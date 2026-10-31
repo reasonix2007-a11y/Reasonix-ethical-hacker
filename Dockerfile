@@ -103,52 +103,30 @@ RUN VER="$(curl -fsSL https://nodejs.org/dist/latest-v24.x/ \
     && rm -f /tmp/node.tar.xz \
     && node --version && npm --version
 
-# ---- Kali tool metapackages ----
-# Each category is its own layer so Railway's layer cache resumes a failed
-# build, and so one slow/broken category cannot stall the others. Wireless and
-# hardware-bound metapackages are omitted: they cannot function on Railway.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends kali-tools-information-gathering \
-       || echo ">>> kali-tools-information-gathering FAILED" ; rm -rf /var/lib/apt/lists/*
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends kali-tools-web \
-       || echo ">>> kali-tools-web FAILED" ; rm -rf /var/lib/apt/lists/*
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends kali-tools-vulnerability \
-       || echo ">>> kali-tools-vulnerability FAILED" ; rm -rf /var/lib/apt/lists/*
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends kali-tools-database \
-       || echo ">>> kali-tools-database FAILED" ; rm -rf /var/lib/apt/lists/*
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends kali-tools-passwords \
-       || echo ">>> kali-tools-passwords FAILED" ; rm -rf /var/lib/apt/lists/*
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends kali-tools-reverse-engineering \
-       || echo ">>> kali-tools-reverse-engineering FAILED" ; rm -rf /var/lib/apt/lists/*
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends kali-tools-exploitation \
-       || echo ">>> kali-tools-exploitation FAILED" ; rm -rf /var/lib/apt/lists/*
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends kali-tools-forensics \
-       || echo ">>> kali-tools-forensics FAILED" ; rm -rf /var/lib/apt/lists/*
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends kali-tools-sniffing-spoofing \
-       || echo ">>> kali-tools-sniffing-spoofing FAILED" ; rm -rf /var/lib/apt/lists/*
-
-# ---- explicit key packages (ensure present even if a metapackage changed) ----
+# ---- Kali CLI security tools (curated, explicit) ----
+# The broad kali-tools-* metapackages pull in GUI apps (Ghidra, Wireshark GUI,
+# Burp), huge wordlist bundles (seclists ~2GB) and other content that cannot run
+# on Railway and made the image too large to export (build deadline exceeded).
+# Install the usable CLI tools explicitly instead. Best-effort: a missing package
+# logs a marker and does not abort the build. Docs/man/caches are stripped in the
+# same layer to keep the image small enough for Railway to export.
 RUN apt-get update \
     && for pkg in nmap masscan nikto whatweb sqlmap sslscan testssl.sh \
-                  wfuzz wafw00f gobuster ffuf dirb dirbuster commix skipfish \
-                  wpscan joomscan whatweb amass sublist3r dnsrecon dnsenum fierce \
-                  theharvester recon-ng spiderfoot dnsmap \
-                  hydra medusa ncrack patator john hashcat crunch \
+                  wfuzz wafw00f gobuster ffuf feroxbuster dirb commix skipfish \
+                  wpscan joomscan \
+                  amass sublist3r dnsrecon dnsenum fierce dnsmap nbtscan \
+                  onesixtyone snmp \
+                  theharvester recon-ng spiderfoot \
+                  hydra medusa ncrack patator john \
                   radare2 binwalk foremost exiftool clamav lynis \
                   tcpdump tshark ngrep \
-                  metasploit-framework exploitdb seclists \
+                  metasploit-framework exploitdb \
                   zaproxy ; do \
          echo ">>> apt install: $pkg"; \
          apt-get install -y --no-install-recommends "$pkg" || echo ">>> apt install FAILED: $pkg"; \
-       done ; rm -rf /var/lib/apt/lists/*
+       done \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /root/.cache
 
 # ---- Go tool binaries from stage 1 ----
 COPY --from=gobuild /out/ /usr/local/go-tools/
@@ -201,9 +179,13 @@ RUN echo ">>> findomain" && curl -fsSL -o /tmp/findomain.zip \
 RUN npm install -g retire snyk wscat || echo ">>> npm global tools FAILED"
 RUN gem install brakeman --no-document || echo ">>> brakeman FAILED"
 
-# ---- MobSF (optional, heavy; installed but not auto-started) ----
-# Enable by starting it and setting MOBSF_API_KEY + MOBSF URL env vars.
-RUN pipx install mobsf || echo ">>> MobSF install FAILED (optional)"
+# MobSF is intentionally not baked in: its full server (Django + Android SDK
+# bits) is multi-GB and pushed the image past Railway's export deadline. Run it
+# as a separate service and point the app at it via MOBSF_API_KEY if needed.
+
+# ---- shrink: strip caches/docs accumulated by pip/gem/npm installs ----
+RUN rm -rf /root/.cache /opt/pipx/.cache /tmp/* \
+      /usr/share/doc/* /usr/share/man/* /usr/share/locale/* 2>/dev/null || true
 
 # ---- application ----
 WORKDIR /app
