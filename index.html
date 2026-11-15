@@ -201,6 +201,65 @@ tailwind.config = {
   html.light .chip:hover{border-color:rgba(139,92,246,.5);color:#7c3aed}
   html.light .chip-on{color:#6b21a8}
   html.light .fm-panel{color:#1e293b}
+  /* ===================== تنقية Apple-dark — متناسقة مع landing.html ===================== */
+  /* تُلحق في نهاية البلوك فتغلب قواعد الوضع الغامق الأساسية (أحدث في الـ cascade) بينما
+     قواعد html.light تبقى أعلى في الـ specificity فلا يتأثر الوضع الفاتح. */
+  :root{
+    --rx-accent:linear-gradient(100deg,#a855f7,#8b5cf6 42%,#22d3ee);
+    --rx-surface:rgba(255,255,255,.04); --rx-surface2:rgba(255,255,255,.065);
+    --rx-border:rgba(255,255,255,.10); --rx-border-strong:rgba(255,255,255,.17);
+  }
+  body{background:
+    radial-gradient(900px 520px at 82% -8%,rgba(139,92,246,.13),transparent 60%),
+    radial-gradient(760px 520px at 8% 8%,rgba(34,211,238,.07),transparent 55%),
+    #060608;}
+  /* تهدئة مؤثرات الخلفية الثقيلة */
+  .gridbg{opacity:.13}
+  .scanlines{opacity:.09}
+  .scanbeam{display:none}
+  #matrix{opacity:.13}
+  #matrix.hot{opacity:.2}
+  /* الأسطح */
+  .glass{background:var(--rx-surface);border:1px solid var(--rx-border);backdrop-filter:blur(16px) saturate(150%)}
+  .glass-strong{background:rgba(16,16,22,.92);backdrop-filter:blur(20px);border:1px solid var(--rx-border-strong)}
+  .glow-b{box-shadow:none}
+  .card-hover:hover{transform:translateY(-4px);border-color:var(--rx-border-strong);box-shadow:0 18px 50px -24px rgba(0,0,0,.7)}
+  /* الأزرار — حبّة كاملة وأهدأ */
+  .btn-primary{background:var(--rx-accent);color:#0a0612;border-radius:999px;box-shadow:0 10px 30px -12px rgba(139,92,246,.55)}
+  .btn-primary:hover{filter:none;transform:translateY(-1px);box-shadow:0 16px 40px -14px rgba(139,92,246,.7)}
+  .btn-cyan{background:var(--rx-accent);color:#0a0612;border-radius:999px;box-shadow:0 10px 30px -12px rgba(34,211,238,.4)}
+  .btn-cyan:hover{filter:none;box-shadow:0 16px 40px -14px rgba(34,211,238,.6)}
+  .btn-ghost{background:var(--rx-surface2);border:1px solid var(--rx-border-strong);color:#f5f6fa}
+  .btn-ghost:hover{background:rgba(255,255,255,.1);border-color:var(--rx-border-strong);color:#fff}
+  button:not(:disabled):hover,[data-action]:hover{filter:none}
+  button:focus-visible,a:focus-visible,[data-action]:focus-visible{outline-color:#8b5cf6}
+  /* المدخلات */
+  .inp{background:var(--rx-surface);border:1px solid var(--rx-border);color:#f5f6fa;border-radius:12px}
+  .inp:focus{border-color:rgba(168,85,247,.6);box-shadow:0 0 0 3px rgba(139,92,246,.18)}
+  .inp::placeholder{color:#6b7080}
+  /* روابط التنقل */
+  .navlink.active{text-shadow:none}
+  .navlink.active::after{box-shadow:none}
+  /* الشرائح */
+  .chip{border:1px solid var(--rx-border);color:#a7abbd}
+  .chip:hover{border-color:var(--rx-border-strong);color:#f5f6fa}
+  .chip-on{background:rgba(168,85,247,.16);border-color:rgba(168,85,247,.5);color:#f3e8ff;box-shadow:none}
+  /* التقدم ومفتاح التبديل */
+  .bar-fill{background:var(--rx-accent)}
+  .switch.on{background:var(--rx-accent)}
+  /* بوابة الدخول */
+  .auth-shell{border:1px solid var(--rx-border-strong);border-radius:24px;box-shadow:0 40px 90px -30px rgba(0,0,0,.8)}
+  .auth-form{background:rgba(12,12,18,.96)}
+  .auth-visual{background:linear-gradient(145deg,rgba(168,85,247,.18),rgba(34,211,238,.06) 55%,rgba(6,6,10,.4))}
+  .auth-tab.active{border-color:#a855f7}
+  .auth-note{border:1px solid var(--rx-border);background:rgba(34,211,238,.06)}
+  .brand-logo{filter:none}
+  /* الطرفية */
+  .term{border:1px solid var(--rx-border)}
+  .term-head{border-bottom:1px solid var(--rx-border)}
+  /* شريط التمرير */
+  ::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14)}
+  ::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.22)}
 </style>
 </head>
 <body class="bg-obsidian text-slate-200 font-ar antialiased overflow-x-hidden">
