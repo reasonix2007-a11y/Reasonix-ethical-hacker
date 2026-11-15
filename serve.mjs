@@ -55,7 +55,7 @@ let scanPort = Number(process.env.REASONIX_SCAN_PORT) || 17777;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production' ||
   (Boolean(process.env.PORT) && process.env.NODE_ENV !== 'development');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
-const DATA_DIR = path.join(ROOT, 'data');
+const DATA_DIR = process.env.REASONIX_DATA_DIR ? path.resolve(process.env.REASONIX_DATA_DIR) : path.join(ROOT, 'data');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const sessions = new Map();
 const authAttempts = new Map();
@@ -417,7 +417,11 @@ function clientIpForAudit(req) {
 async function proxyScanner(req, res, pathname, search) {
   const session = sessionUser(req);
   const anonymousQuickScan = req.method === 'POST' && pathname === '/quick-scan';
-  if (!session && !anonymousQuickScan) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول.' });
+  // The UI probes scanner readiness on the boot screen and status bar before
+  // sign-in; /health exposes only non-sensitive status, so allow it anonymously
+  // (otherwise every pre-auth probe logs a 401 in the console).
+  const anonymousHealth = req.method === 'GET' && pathname === '/health';
+  if (!session && !anonymousQuickScan && !anonymousHealth) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول.' });
   const allowed = (req.method === 'GET' && ['/health', '/tools', '/knowledge', '/scan/status'].includes(pathname)) ||
     (req.method === 'POST' && ['/scan/start', '/scan/cancel', '/consent/accept', '/file-scan', '/quick-scan'].includes(pathname));
   if (!allowed) return sendJson(res, 404, { error: 'Not found' });

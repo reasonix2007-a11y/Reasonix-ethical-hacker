@@ -213,12 +213,12 @@ tailwind.config = {
     radial-gradient(900px 520px at 82% -8%,rgba(139,92,246,.13),transparent 60%),
     radial-gradient(760px 520px at 8% 8%,rgba(34,211,238,.07),transparent 55%),
     #060608;}
-  /* تهدئة مؤثرات الخلفية الثقيلة */
-  .gridbg{opacity:.13}
-  .scanlines{opacity:.09}
-  .scanbeam{display:none}
-  #matrix{opacity:.13}
-  #matrix.hot{opacity:.2}
+  /* أجواء بيئة الفحص — غامرة لكن مصقولة (شبكة + مسح ضوئي + ماتريكس حيّ) */
+  .gridbg{opacity:.34}
+  .scanlines{opacity:.22}
+  .scanbeam{display:block;opacity:.3}
+  #matrix{opacity:.3}
+  #matrix.hot{opacity:.52}
   /* الأسطح */
   .glass{background:var(--rx-surface);border:1px solid var(--rx-border);backdrop-filter:blur(16px) saturate(150%)}
   .glass-strong{background:rgba(16,16,22,.92);backdrop-filter:blur(20px);border:1px solid var(--rx-border-strong)}
@@ -964,7 +964,7 @@ function setAuthMode(mode){
   $('#auth-tab-login').classList.toggle('active',!signup);$('#auth-tab-signup').classList.toggle('active',signup);
   $('#login-error').textContent='';$('#signup-error').textContent='';
 }
-async function enterApp(user,password){activeUser=user;sessionConsent=null;browserDataKey=null;browserDataSalt=null;state.current=null;state.history=[];state.baseline=null;state.aiHistory=[];state.chatTranscript=[];state.artifactDisplayedName='';state.artifactMessageKey='file_upload_hint';state.artifactMessageRaw='';state.artifactMessageClass='mt-2 block min-h-5 text-xs text-slate-400';state.lang='ar';state.settings={matrix:true,anim:true,autoReport:false,defaultProfile:'full'};state.filters={sev:'',type:'',q:''};await restore(password);applySettings();applyLang();$('#auth-gate').classList.add('hidden');$('#auth-logout').classList.remove('hidden');document.body.classList.remove('overflow-hidden');refreshToolInventory();}
+async function enterApp(user,password){activeUser=user;sessionConsent=null;browserDataKey=null;browserDataSalt=null;state.current=null;state.history=[];state.baseline=null;state.aiHistory=[];state.chatTranscript=[];state.artifactDisplayedName='';state.artifactMessageKey='file_upload_hint';state.artifactMessageRaw='';state.artifactMessageClass='mt-2 block min-h-5 text-xs text-slate-400';state.lang='ar';state.settings={matrix:true,anim:true,autoReport:false,defaultProfile:'full'};state.filters={sev:'',type:'',q:''};await restore(password);applySettings();applyLang();$('#auth-gate').classList.add('hidden');$('#auth-logout').classList.remove('hidden');document.body.classList.remove('overflow-hidden');setTimeout(refreshToolInventory,250);}
 async function submitLogin(event){
   event.preventDefault();const error=$('#login-error');error.textContent='';
   try{const password=$('#login-password').value;const result=await authRequest('/api/auth/login',{email:$('#login-email').value,password});await enterApp(result.user,password);toast(t('toast_login'),'info')}
@@ -3283,7 +3283,7 @@ function renderAll(){renderOverview();renderFindings();renderReport()}
 function bootLine(txt,cls='info'){const d=document.createElement('div');d.className='ln '+cls;d.textContent=txt;$('#boot-log').appendChild(d);return d}
 function dismissBoot(){const element=$('#boot');if(!element)return;element.classList.add('boot-hidden');setTimeout(()=>element.remove(),650)}
 async function boot(){
-  initMatrix();applySettings();refreshToolInventory();setInterval(()=>{if(!document.hidden)refreshToolInventory()},30000);
+  initMatrix();applySettings();if(activeUser)refreshToolInventory();setInterval(()=>{if(!document.hidden&&activeUser)refreshToolInventory()},30000);
   const bl=$('#boot-log');
   const apiOnline=await serverAvailable();
   const lines=[['REASONIX SCANNER CLIENT','cmd'],['▸ scan API .......... '+(apiOnline?'ONLINE':'OFFLINE'),apiOnline?'ok':'warn'],['▸ server-verified results only','info'],['▸ target authorization gate ........ ENABLED','warn']];

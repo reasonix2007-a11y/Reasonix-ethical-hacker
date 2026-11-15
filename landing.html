@@ -34,6 +34,15 @@
   a{color:inherit;text-decoration:none}
   img{max-width:100%;display:block}
   .wrap{max-width:var(--maxw);margin-inline:auto;padding-inline:24px}
+
+  /* ---------- scanning-environment atmosphere ---------- */
+  .fx{position:fixed;inset:0;pointer-events:none;z-index:0}
+  .fx-grid{opacity:.5;background-image:linear-gradient(rgba(139,92,246,.07) 1px,transparent 1px),linear-gradient(90deg,rgba(139,92,246,.07) 1px,transparent 1px);background-size:46px 46px;mask-image:radial-gradient(ellipse 85% 75% at 50% 18%,#000 35%,transparent 100%)}
+  .fx-scanlines{opacity:.22;background:repeating-linear-gradient(0deg,rgba(0,0,0,.22) 0 1px,transparent 1px 3px)}
+  .fx-beam{left:0;right:0;height:120px;opacity:.26;background:linear-gradient(180deg,transparent,rgba(168,85,247,.16),rgba(34,211,238,.1),transparent);animation:beam 7.5s linear infinite}
+  @keyframes beam{0%{top:-140px}100%{top:100vh}}
+  header,section,footer{position:relative;z-index:1}
+  @media (prefers-reduced-motion:reduce){.fx-beam{display:none}}
   .eyebrow{font-size:13px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;
     color:transparent;background:var(--accent-grad);-webkit-background-clip:text;background-clip:text;display:inline-block}
   .gtext{color:transparent;background:var(--accent-grad);-webkit-background-clip:text;background-clip:text}
@@ -82,6 +91,10 @@
   .dot{width:11px;height:11px;border-radius:50%;background:#2a2a35}
   .mock-bar .addr{margin-inline-start:14px;font-size:12px;color:var(--faint);font-family:ui-monospace,monospace;
     background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:8px;padding:5px 12px}
+  .mock-bar .live{margin-inline-start:auto;font-family:ui-monospace,monospace;font-size:11px;font-weight:700;
+    letter-spacing:.08em;color:#34d399;display:inline-flex;align-items:center;gap:6px}
+  .mock-bar .live i{width:7px;height:7px;border-radius:50%;background:#34d399;box-shadow:0 0 8px #34d399;animation:livepulse 1.4s step-end infinite}
+  @keyframes livepulse{50%{opacity:.25}}
   .mock-body{display:grid;grid-template-columns:1.1fr 1fr;gap:18px;padding:22px}
   .mcard{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:18px}
   .mcard h4{font-size:13px;color:var(--muted);font-weight:700;margin-bottom:14px;letter-spacing:.02em}
@@ -198,6 +211,11 @@
 </head>
 <body>
 
+<!-- scanning-environment atmosphere -->
+<div class="fx fx-grid"></div>
+<div class="fx fx-scanlines"></div>
+<div class="fx fx-beam"></div>
+
 <!-- NAV -->
 <header class="nav" id="nav">
   <div class="wrap nav-inner">
@@ -239,6 +257,7 @@
         <div class="mock-bar">
           <span class="dot"></span><span class="dot"></span><span class="dot"></span>
           <span class="addr">reasonix · فحص مباشر — example.com</span>
+          <span class="live"><i></i>LIVE</span>
         </div>
         <div class="mock-body">
           <div class="mcard">
