@@ -579,11 +579,22 @@ const server = http.createServer(async (req, res) => {
       if (handled === false) sendJson(res, 404, { error: 'Not found' });
       return;
     }
-    if (pathname !== '/' && pathname !== '/index.html' && pathname !== '/reasonix-logo.svg' && pathname !== '/reasonix-mark.svg') return sendJson(res, 404, { error: 'Not found' });
+    // Static routes: '/' serves the marketing landing page; the scanner app is
+    // served at '/app' (and '/index.html' for compatibility).
+    const STATIC_ROUTES = {
+      '/': 'landing.html',
+      '/landing.html': 'landing.html',
+      '/app': 'index.html',
+      '/index.html': 'index.html',
+      '/reasonix-logo.svg': 'reasonix-logo.svg',
+      '/reasonix-mark.svg': 'reasonix-mark.svg',
+    };
+    const staticFile = STATIC_ROUTES[pathname];
+    if (!staticFile) return sendJson(res, 404, { error: 'Not found' });
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return sendJson(res, 405, { error: 'الطريقة غير مسموحة لهذا المسار.' }, { Allow: 'GET, HEAD' });
     }
-    const f = path.join(ROOT, pathname === '/reasonix-logo.svg' || pathname === '/reasonix-mark.svg' ? pathname.slice(1) : 'index.html');
+    const f = path.join(ROOT, staticFile);
     const isHtml = path.extname(f) === '.html';
     const nonce = isHtml ? randomBytes(18).toString('base64') : '';
     const body = await readFile(f);

@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Reasonix — منصة فحص الثغرات بالذكاء الاصطناعي</title>
+<meta name="description" content="Reasonix يفحص أصولك المصرّح لك بها بأقوى أدوات الاختبار الأمني، ويحوّل النتائج إلى تقارير واضحة قابلة للتنفيذ بمساعدة الذكاء الاصطناعي.">
+<link rel="icon" type="image/svg+xml" href="/reasonix-mark.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700;800;900&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#060608; --bg2:#0b0b11; --surface:rgba(255,255,255,.035);
+    --surface-2:rgba(255,255,255,.06); --border:rgba(255,255,255,.09);
+    --border-strong:rgba(255,255,255,.16);
+    --text:#f5f6fa; --muted:#a7abbd; --faint:#6b7080;
+    --violet:#8b5cf6; --purple:#a855f7; --cyan:#22d3ee; --pink:#e879f9;
+    --accent-grad:linear-gradient(100deg,#a855f7,#8b5cf6 42%,#22d3ee);
+    --radius:22px; --radius-sm:14px; --maxw:1180px;
+    --sans:'Tajawal',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+  body{
+    font-family:var(--sans); color:var(--text); background:var(--bg);
+    line-height:1.6; letter-spacing:-.01em; overflow-x:hidden;
+    -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
+    background-image:
+      radial-gradient(900px 520px at 82% -8%, rgba(139,92,246,.14), transparent 60%),
+      radial-gradient(760px 520px at 8% 8%, rgba(34,211,238,.08), transparent 55%);
+    background-attachment:fixed;
+  }
+  a{color:inherit;text-decoration:none}
+  img{max-width:100%;display:block}
+  .wrap{max-width:var(--maxw);margin-inline:auto;padding-inline:24px}
+  .eyebrow{font-size:13px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;
+    color:transparent;background:var(--accent-grad);-webkit-background-clip:text;background-clip:text;display:inline-block}
+  .gtext{color:transparent;background:var(--accent-grad);-webkit-background-clip:text;background-clip:text}
+  .muted{color:var(--muted)}
+
+  /* ---------- buttons ---------- */
+  .btn{display:inline-flex;align-items:center;gap:9px;font-weight:700;font-size:15px;
+    padding:13px 24px;border-radius:999px;border:1px solid transparent;cursor:pointer;
+    transition:transform .18s ease, box-shadow .25s ease, background .25s ease, border-color .25s ease;white-space:nowrap}
+  .btn:active{transform:scale(.97)}
+  .btn-primary{background:var(--accent-grad);color:#0a0612;box-shadow:0 10px 30px -10px rgba(139,92,246,.6)}
+  .btn-primary:hover{transform:translateY(-2px);box-shadow:0 18px 44px -12px rgba(139,92,246,.75)}
+  .btn-ghost{background:var(--surface-2);color:var(--text);border-color:var(--border-strong);backdrop-filter:blur(14px)}
+  .btn-ghost:hover{background:rgba(255,255,255,.1);transform:translateY(-2px)}
+  .btn-sm{padding:10px 18px;font-size:14px}
+
+  /* ---------- nav ---------- */
+  header.nav{position:sticky;top:0;z-index:50;transition:background .3s, border-color .3s}
+  header.nav.scrolled{background:rgba(8,8,12,.72);backdrop-filter:saturate(160%) blur(18px);
+    border-bottom:1px solid var(--border)}
+  .nav-inner{display:flex;align-items:center;justify-content:space-between;height:70px}
+  .brand{display:flex;align-items:center;gap:11px;font-weight:800}
+  .brand img{height:30px;width:30px}
+  .brand .name{font-size:19px;letter-spacing:-.02em}
+  .nav-links{display:flex;align-items:center;gap:34px}
+  .nav-links a.lnk{font-size:15px;color:var(--muted);font-weight:600;transition:color .2s}
+  .nav-links a.lnk:hover{color:var(--text)}
+  .nav-cta{display:flex;align-items:center;gap:12px}
+  .menu-btn{display:none;background:none;border:0;color:var(--text);padding:8px;cursor:pointer}
+
+  /* ---------- hero ---------- */
+  .hero{padding:72px 0 40px;text-align:center}
+  .hero h1{font-size:clamp(40px,7vw,78px);line-height:1.04;font-weight:900;letter-spacing:-.03em;margin:22px 0 0}
+  .hero p.sub{font-size:clamp(17px,2.3vw,21px);color:var(--muted);max-width:640px;margin:22px auto 0;line-height:1.7}
+  .hero-cta{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;margin-top:34px}
+  .hero-note{margin-top:18px;font-size:13px;color:var(--faint)}
+
+  /* ---------- product mock ---------- */
+  .mock-stage{margin:54px auto 0;max-width:960px;position:relative}
+  .mock-stage::before{content:"";position:absolute;inset:-6% 10% auto;height:70%;
+    background:radial-gradient(ellipse at 50% 0,rgba(139,92,246,.35),transparent 70%);filter:blur(40px);z-index:0}
+  .mock{position:relative;z-index:1;background:linear-gradient(180deg,rgba(18,18,26,.9),rgba(10,10,15,.92));
+    border:1px solid var(--border-strong);border-radius:26px;overflow:hidden;
+    box-shadow:0 40px 90px -30px rgba(0,0,0,.8),0 0 0 1px rgba(255,255,255,.02) inset}
+  .mock-bar{display:flex;align-items:center;gap:8px;padding:15px 18px;border-bottom:1px solid var(--border)}
+  .dot{width:11px;height:11px;border-radius:50%;background:#2a2a35}
+  .mock-bar .addr{margin-inline-start:14px;font-size:12px;color:var(--faint);font-family:ui-monospace,monospace;
+    background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:8px;padding:5px 12px}
+  .mock-body{display:grid;grid-template-columns:1.1fr 1fr;gap:18px;padding:22px}
+  .mcard{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:18px}
+  .mcard h4{font-size:13px;color:var(--muted);font-weight:700;margin-bottom:14px;letter-spacing:.02em}
+  .ring{width:104px;height:104px;border-radius:50%;margin:4px auto 10px;display:grid;place-items:center;
+    background:conic-gradient(var(--cyan) 0 78%,rgba(255,255,255,.08) 78% 100%);position:relative}
+  .ring::before{content:"";position:absolute;inset:11px;border-radius:50%;background:#0c0c12}
+  .ring span{position:relative;font-weight:900;font-size:26px}
+  .ring small{position:relative;display:block;text-align:center;font-size:11px;color:var(--faint);font-weight:600}
+  .finding{display:flex;align-items:center;gap:11px;padding:11px 0;border-bottom:1px solid var(--border)}
+  .finding:last-child{border-bottom:0}
+  .sev{font-size:11px;font-weight:800;padding:3px 9px;border-radius:7px;flex-shrink:0}
+  .sev.crit{background:rgba(239,68,68,.16);color:#fca5a5}
+  .sev.high{background:rgba(249,115,22,.16);color:#fdba74}
+  .sev.med{background:rgba(234,179,8,.15);color:#fde047}
+  .sev.low{background:rgba(34,211,238,.14);color:#67e8f9}
+  .finding .ftxt{font-size:13.5px;color:var(--text);font-weight:600}
+  .finding .fsub{font-size:11.5px;color:var(--faint)}
+
+  /* ---------- logos / stats strip ---------- */
+  .strip{display:flex;flex-wrap:wrap;justify-content:center;gap:14px;margin-top:46px}
+  .chip{display:inline-flex;align-items:center;gap:8px;font-size:13.5px;color:var(--muted);font-weight:600;
+    background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:8px 16px}
+  .chip b{color:var(--text);font-weight:800}
+
+  /* ---------- sections ---------- */
+  section{padding:88px 0}
+  .sec-head{text-align:center;max-width:680px;margin:0 auto 54px}
+  .sec-head h2{font-size:clamp(30px,4.6vw,46px);font-weight:900;letter-spacing:-.025em;line-height:1.1}
+  .sec-head p{color:var(--muted);font-size:18px;margin-top:16px;line-height:1.7}
+
+  .features{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+  .feat{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:30px;
+    transition:transform .3s ease, border-color .3s ease, background .3s ease}
+  .feat:hover{transform:translateY(-5px);border-color:var(--border-strong);background:var(--surface-2)}
+  .feat .ic{width:50px;height:50px;border-radius:14px;display:grid;place-items:center;margin-bottom:18px;
+    background:linear-gradient(145deg,rgba(168,85,247,.22),rgba(34,211,238,.14));border:1px solid var(--border-strong)}
+  .feat .ic svg{width:26px;height:26px;stroke:#d8b4fe}
+  .feat h3{font-size:20px;font-weight:800;letter-spacing:-.01em}
+  .feat p{color:var(--muted);font-size:15px;margin-top:10px;line-height:1.7}
+
+  /* ---------- steps ---------- */
+  .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;counter-reset:step}
+  .step{position:relative;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:30px 28px}
+  .step::before{counter-increment:step;content:counter(step);display:grid;place-items:center;
+    width:42px;height:42px;border-radius:12px;font-weight:900;font-size:18px;color:#0a0612;
+    background:var(--accent-grad);margin-bottom:18px}
+  .step h3{font-size:19px;font-weight:800}
+  .step p{color:var(--muted);font-size:14.5px;margin-top:9px;line-height:1.7}
+
+  /* ---------- tools ---------- */
+  .tools-grid{display:flex;flex-wrap:wrap;gap:12px;justify-content:center;max-width:860px;margin:0 auto}
+  .tool-pill{font-family:ui-monospace,'Share Tech Mono',monospace;font-size:14px;color:var(--muted);
+    background:var(--surface);border:1px solid var(--border);border-radius:11px;padding:11px 18px;
+    transition:color .2s, border-color .2s, transform .2s}
+  .tool-pill:hover{color:var(--text);border-color:var(--border-strong);transform:translateY(-3px)}
+
+  /* ---------- ethics band ---------- */
+  .band{background:linear-gradient(120deg,rgba(168,85,247,.1),rgba(34,211,238,.06));
+    border:1px solid var(--border);border-radius:var(--radius);padding:40px 44px;display:flex;gap:22px;align-items:flex-start}
+  .band .shield{flex-shrink:0;width:52px;height:52px;border-radius:14px;display:grid;place-items:center;
+    background:var(--surface-2);border:1px solid var(--border-strong)}
+  .band .shield svg{width:28px;height:28px;stroke:var(--cyan)}
+  .band h3{font-size:22px;font-weight:800}
+  .band p{color:var(--muted);font-size:15.5px;margin-top:10px;line-height:1.75;max-width:720px}
+
+  /* ---------- pricing ---------- */
+  .price-wrap{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;max-width:820px;margin:0 auto}
+  .plan{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:34px}
+  .plan.featured{border-color:rgba(168,85,247,.45);background:linear-gradient(180deg,rgba(168,85,247,.08),var(--surface));
+    box-shadow:0 30px 70px -34px rgba(139,92,246,.5)}
+  .plan .ptag{font-size:13px;font-weight:700;color:var(--muted)}
+  .plan.featured .ptag{color:transparent;background:var(--accent-grad);-webkit-background-clip:text;background-clip:text}
+  .plan .pprice{font-size:40px;font-weight:900;margin:14px 0 2px;letter-spacing:-.02em}
+  .plan .pprice small{font-size:15px;font-weight:600;color:var(--faint)}
+  .plan ul{list-style:none;margin:22px 0 26px;display:grid;gap:12px}
+  .plan li{display:flex;gap:10px;align-items:center;font-size:14.5px;color:var(--muted)}
+  .plan li svg{width:18px;height:18px;stroke:var(--cyan);flex-shrink:0}
+  .plan .btn{width:100%;justify-content:center}
+
+  /* ---------- final cta ---------- */
+  .final{text-align:center;background:
+      radial-gradient(600px 300px at 50% 120%,rgba(34,211,238,.12),transparent 60%),
+      linear-gradient(180deg,rgba(168,85,247,.1),transparent);
+    border:1px solid var(--border);border-radius:30px;padding:70px 30px;margin-top:10px}
+  .final h2{font-size:clamp(30px,5vw,52px);font-weight:900;letter-spacing:-.03em;line-height:1.08}
+  .final p{color:var(--muted);font-size:18px;margin:18px auto 0;max-width:520px}
+
+  /* ---------- footer ---------- */
+  footer{border-top:1px solid var(--border);padding:44px 0 56px;margin-top:90px}
+  .foot-inner{display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap}
+  .foot-inner .muted{font-size:13.5px}
+
+  /* ---------- reveal (only hidden when JS is active, so no-JS still shows) ---------- */
+  .reveal{transition:opacity .7s cubic-bezier(.2,.7,.2,1),transform .7s cubic-bezier(.2,.7,.2,1)}
+  html.js .reveal{opacity:0;transform:translateY(22px)}
+  html.js .reveal.in{opacity:1;transform:none}
+
+  @media (max-width:880px){
+    .nav-links{display:none}
+    .nav-cta .btn-ghost,.menu-btn{display:none}
+    .mock-body{grid-template-columns:1fr}
+    .features,.steps{grid-template-columns:1fr}
+    .price-wrap{grid-template-columns:1fr}
+    .band{flex-direction:column}
+    section{padding:64px 0}
+    .hero{padding:48px 0 20px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *{animation:none!important;transition:none!important}
+    .reveal{opacity:1;transform:none}
+    html{scroll-behavior:auto}
+  }
+</style>
+</head>
+<body>
+
+<!-- NAV -->
+<header class="nav" id="nav">
+  <div class="wrap nav-inner">
+    <a href="/" class="brand">
+      <img src="/reasonix-mark.svg" alt="Reasonix">
+      <span class="name">Reasonix</span>
+    </a>
+    <nav class="nav-links">
+      <a class="lnk" href="#features">المميزات</a>
+      <a class="lnk" href="#how">كيف يعمل</a>
+      <a class="lnk" href="#tools">الأدوات</a>
+      <a class="lnk" href="#pricing">الأسعار</a>
+    </nav>
+    <div class="nav-cta">
+      <a class="btn btn-ghost btn-sm" href="/app">تسجيل الدخول</a>
+      <a class="btn btn-primary btn-sm" href="/app">ابدأ الفحص</a>
+      <button class="menu-btn" id="menuBtn" aria-label="القائمة">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<!-- HERO -->
+<section class="hero">
+  <div class="wrap">
+    <span class="eyebrow reveal">منصة فحص الثغرات بالذكاء الاصطناعي</span>
+    <h1 class="reveal">أمانك الرقمي،<br><span class="gtext">بصورة أوضح</span></h1>
+    <p class="sub reveal">Reasonix يفحص أصولك المصرّح لك بها بأقوى أدوات الاختبار الأمني، ويحوّل النتائج إلى تقارير واضحة وقابلة للتنفيذ — بمساعدة الذكاء الاصطناعي.</p>
+    <div class="hero-cta reveal">
+      <a class="btn btn-primary" href="/app">ابدأ الفحص المجاني →</a>
+      <a class="btn btn-ghost" href="#how">شاهد كيف يعمل</a>
+    </div>
+    <p class="hero-note reveal">فحص سريع بـ Nmap و SQLmap دون تسجيل دخول · تقارير مشفّرة · للاستخدام المصرّح به</p>
+
+    <!-- product mock -->
+    <div class="mock-stage reveal">
+      <div class="mock">
+        <div class="mock-bar">
+          <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+          <span class="addr">reasonix · فحص مباشر — example.com</span>
+        </div>
+        <div class="mock-body">
+          <div class="mcard">
+            <h4>درجة المخاطرة</h4>
+            <div class="ring"><span>B+</span></div>
+            <small style="text-align:center;display:block;color:var(--faint);font-size:12px">7 ثغرات · 24 أداة عاملة</small>
+          </div>
+          <div class="mcard">
+            <h4>أبرز النتائج</h4>
+            <div class="finding"><span class="sev crit">حرجة</span><div><div class="ftxt">SQL Injection</div><div class="fsub">/login · معامل user</div></div></div>
+            <div class="finding"><span class="sev high">عالية</span><div><div class="ftxt">رأس أمان ناقص</div><div class="fsub">Content-Security-Policy</div></div></div>
+            <div class="finding"><span class="sev med">متوسطة</span><div><div class="ftxt">إصدار TLS قديم</div><div class="fsub">TLS 1.0 مفعّل</div></div></div>
+            <div class="finding"><span class="sev low">منخفضة</span><div><div class="ftxt">كشف إصدار الخادم</div><div class="fsub">Server header</div></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="strip reveal">
+      <span class="chip"><b>150+</b> أداة احترافية</span>
+      <span class="chip"><b>AI</b> تحليل ذكي</span>
+      <span class="chip"><b>فوري</b> تقرير قابل للتنفيذ</span>
+      <span class="chip"><b>مشفّر</b> سجل الفحوصات</span>
+    </div>
+  </div>
+</section>
+
+<!-- FEATURES -->
+<section id="features">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <h2>كل ما تحتاجه لتأمين أصولك</h2>
+      <p>منصة واحدة تجمع أدوات الاختبار الاحترافية ومحرّك تحليل ذكي وتقارير جاهزة للتنفيذ.</p>
+    </div>
+    <div class="features">
+      <div class="feat reveal">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 1 0 10 10"/><path d="M12 6v6l4 2"/></svg></div>
+        <h3>فحص شامل بالذكاء الاصطناعي</h3>
+        <p>يدمج Reasonix بين أدوات الفحص ومحرّك تحليل ذكي يرتّب الثغرات حسب الخطورة ويشرح سببها وأثرها.</p>
+      </div>
+      <div class="feat reveal">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m14 6 6 6-6 6"/><path d="M10 18 4 12l6-6"/></svg></div>
+        <h3>أدوات احترافية جاهزة</h3>
+        <p>Nmap و Nuclei و SQLmap و Metasploit و OWASP ZAP وأكثر من 150 أداة — مثبّتة وجاهزة للعمل دون إعداد.</p>
+      </div>
+      <div class="feat reveal">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 15l2 2 4-4"/></svg></div>
+        <h3>تقارير واضحة قابلة للتنفيذ</h3>
+        <p>لكل ثغرة شدّتها ودليلها وخطوة الإصلاح — تقارير مفهومة للفرق التقنية والإدارية على حدٍّ سواء.</p>
+      </div>
+      <div class="feat reveal">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></svg></div>
+        <h3>مساعد AI للأمن</h3>
+        <p>اسأل المساعد عن أي ثغرة أو نتيجة واحصل على شرح مبسّط وخطة معالجة خطوة بخطوة.</p>
+      </div>
+      <div class="feat reveal">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9z"/></svg></div>
+        <h3>فحص سريع فوري</h3>
+        <p>أدخل الهدف واحصل على نتيجة أولية بـ Nmap و SQLmap دون تسجيل دخول، مع خيار إكمال الفحص الكامل.</p>
+      </div>
+      <div class="feat reveal">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
+        <h3>خصوصية وتشفير</h3>
+        <p>سجل فحوصاتك وتقاريرك يُشفّر بكلمة مرورك، ويبقى تحت سيطرتك وحدك.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- HOW -->
+<section id="how">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <h2>من الهدف إلى التقرير في ثلاث خطوات</h2>
+      <p>بسيط بما يكفي للمبتدئ، وقويّ بما يكفي للمحترف.</p>
+    </div>
+    <div class="steps">
+      <div class="step reveal"><h3>أدخل هدفك المصرّح به</h3><p>ضع رابط الموقع أو التطبيق الذي تملك تفويضاً كتابياً بفحصه.</p></div>
+      <div class="step reveal"><h3>Reasonix يفحص تلقائياً</h3><p>تعمل الأدوات بالتوازي، ويجمع المحرّك الذكي النتائج ويرتّبها حسب الخطورة.</p></div>
+      <div class="step reveal"><h3>احصل على تقرير وخطة</h3><p>تقرير واضح لكل ثغرة مع دليلها وخطوات إصلاحها، جاهز للمشاركة.</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- TOOLS -->
+<section id="tools">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <h2>أقوى الأدوات، بمكان واحد</h2>
+      <p>مجموعة واسعة من أدوات الاختبار الأمني مفتوحة المصدر، مثبّتة وجاهزة.</p>
+    </div>
+    <div class="tools-grid reveal">
+      <span class="tool-pill">nmap</span><span class="tool-pill">nuclei</span><span class="tool-pill">sqlmap</span>
+      <span class="tool-pill">metasploit</span><span class="tool-pill">OWASP ZAP</span><span class="tool-pill">httpx</span>
+      <span class="tool-pill">subfinder</span><span class="tool-pill">ffuf</span><span class="tool-pill">gobuster</span>
+      <span class="tool-pill">nikto</span><span class="tool-pill">wpscan</span><span class="tool-pill">amass</span>
+      <span class="tool-pill">testssl.sh</span><span class="tool-pill">wafw00f</span><span class="tool-pill">katana</span>
+      <span class="tool-pill">dalfox</span><span class="tool-pill">trivy</span><span class="tool-pill">+ 150 أداة</span>
+    </div>
+  </div>
+</section>
+
+<!-- ETHICS BAND -->
+<section style="padding-top:20px">
+  <div class="wrap">
+    <div class="band reveal">
+      <div class="shield"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></div>
+      <div>
+        <h3>للاستخدام المصرّح به فقط</h3>
+        <p>Reasonix مصمّم لاختبار الأصول التي تملك تفويضاً كتابياً بفحصها. يفرض النظام نطاقات مُصرّحاً بها وموافقة مسبقة لكل فحص — لأن الأمان المسؤول يبدأ من الإذن.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- PRICING -->
+<section id="pricing">
+  <div class="wrap">
+    <div class="sec-head reveal">
+      <h2>ابدأ مجاناً، وطوّر عند الحاجة</h2>
+      <p>جرّب الفحص السريع الآن، وافتح المنصة الكاملة مع خطة Pro.</p>
+    </div>
+    <div class="price-wrap">
+      <div class="plan reveal">
+        <div class="ptag">البداية</div>
+        <div class="pprice">0<small> / مجاناً</small></div>
+        <p class="muted" style="font-size:14px">للتجربة والفحص السريع.</p>
+        <ul>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>فحص سريع بـ Nmap و SQLmap</li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>نتيجة فورية دون تسجيل</li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>عرض أبرز الثغرات</li>
+        </ul>
+        <a class="btn btn-ghost" href="/app">جرّب الآن</a>
+      </div>
+      <div class="plan featured reveal">
+        <div class="ptag">Reasonix Pro</div>
+        <div class="pprice">معاينة</div>
+        <p class="muted" style="font-size:14px">المنصة الكاملة بكل الأدوات والذكاء الاصطناعي.</p>
+        <ul>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>فحص كامل بأكثر من 150 أداة</li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>مساعد AI وتحليل ذكي</li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>تقارير مفصّلة مشفّرة</li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>سجل فحوصات محفوظ</li>
+        </ul>
+        <a class="btn btn-primary" href="/app">أنشئ حساباً</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- FINAL CTA -->
+<section style="padding-top:20px">
+  <div class="wrap">
+    <div class="final reveal">
+      <h2>جاهز تشوف أمانك<br><span class="gtext">بصورة أوضح؟</span></h2>
+      <p>ابدأ فحصك الأول خلال دقائق — دون إعداد معقّد.</p>
+      <div class="hero-cta" style="margin-top:30px">
+        <a class="btn btn-primary" href="/app">ابدأ الآن مجاناً →</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- FOOTER -->
+<footer>
+  <div class="wrap foot-inner">
+    <a href="/" class="brand"><img src="/reasonix-mark.svg" alt="Reasonix" style="height:26px;width:26px"><span class="name" style="font-size:17px">Reasonix<sup style="font-size:10px">®</sup></span></a>
+    <span class="muted">© 2026 Reasonix — منصة الأمن السيبراني · للاستخدام المصرّح به فقط</span>
+  </div>
+</footer>
+
+<script nonce="__REASONIX_NONCE__">
+  // mark JS active so reveal animations apply (no-JS keeps everything visible)
+  document.documentElement.classList.add('js');
+
+  // if IntersectionObserver is unavailable, reveal everything immediately
+  const revealAll = () => document.querySelectorAll('.reveal').forEach(el => el.classList.add('in'));
+
+  // sticky nav shadow
+  const nav = document.getElementById('nav');
+  const onScroll = () => nav.classList.toggle('scrolled', window.scrollY > 10);
+  onScroll(); window.addEventListener('scroll', onScroll, { passive:true });
+
+  // scroll reveal
+  if ('IntersectionObserver' in window) {
+    const io = new IntersectionObserver((entries) => {
+      for (const e of entries) if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); }
+    }, { threshold:0.12, rootMargin:'0px 0px -40px 0px' });
+    document.querySelectorAll('.reveal').forEach((el, i) => {
+      el.style.transitionDelay = Math.min(i % 6, 5) * 60 + 'ms';
+      io.observe(el);
+    });
+  } else {
+    revealAll();
+  }
+
+  // mobile menu: jump to sections quickly
+  document.getElementById('menuBtn')?.addEventListener('click', () => {
+    document.getElementById('features').scrollIntoView({ behavior:'smooth' });
+  });
+</script>
+</body>
+</html>
