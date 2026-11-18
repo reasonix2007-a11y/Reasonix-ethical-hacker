@@ -2,13 +2,14 @@
 // user's own key and grounds the answer in the platform's actual scan results.
 // No SDK dependency: each provider is reached over its documented HTTPS API.
 
-export const VALID_AI_PROVIDERS = ['openai', 'gemini', 'anthropic'];
+export const VALID_AI_PROVIDERS = ['openai', 'gemini', 'anthropic', 'cohere'];
 
 // Model names can be overridden per deployment without code changes.
 export const AI_MODELS = {
   openai: String(process.env.REASONIX_OPENAI_MODEL || 'gpt-4o-mini').trim(),
   gemini: String(process.env.REASONIX_GEMINI_MODEL || 'gemini-flash-latest').trim(),
   anthropic: String(process.env.REASONIX_ANTHROPIC_MODEL || 'claude-opus-5-5').trim(),
+  cohere: String(process.env.REASONIX_COHERE_MODEL || 'command-a-03-2025').trim(),
 };
 
 export const AI_MAX_CONTEXT_CHARS = 12_000;
@@ -17,6 +18,7 @@ const AI_PROVIDER_URLS = {
   openai: 'https://api.openai.com/v1/chat/completions',
   gemini: model => `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
   anthropic: 'https://api.anthropic.com/v1/messages',
+  cohere: 'https://api.cohere.com/v2/chat',
 };
 // Anthropic models that accept server-side refusal fallback ("default" routing).
 const ANTHROPIC_FALLBACK_MODELS = new Set(['claude-opus-5-5', 'claude-opus-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5']);
@@ -124,9 +126,22 @@ async function callAnthropic(apiKey, systemPrompt, messages) {
     : { ok: false, error: `لم يُرجع النموذج نصاً (${data?.stop_reason || 'empty'}).` };
 }
 
+async function callCohere(apiKey, systemPrompt, messages) {
+  const model = AI_MODELS.cohere;
+  const { response, data } = await postJson(AI_PROVIDER_URLS.cohere,
+    { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    { model, messages: [{ role: 'system', content: systemPrompt }, ...messages] });
+  if (!response.ok) return { ok: false, error: providerErrorText(data, response.status) };
+  // v2 chat: data.message.content is an array of blocks; keep the text ones.
+  const blocks = Array.isArray(data?.message?.content) ? data.message.content : [];
+  const text = blocks.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n').trim();
+  return text ? { ok: true, text, model } : { ok: false, error: `لم يُرجع المزود نصاً (${data?.finish_reason || 'empty'}).` };
+}
+
 export function aiProviderCall(provider, apiKey, systemPrompt, messages) {
   if (provider === 'openai') return callOpenAi(apiKey, systemPrompt, messages);
   if (provider === 'gemini') return callGemini(apiKey, systemPrompt, messages);
   if (provider === 'anthropic') return callAnthropic(apiKey, systemPrompt, messages);
+  if (provider === 'cohere') return callCohere(apiKey, systemPrompt, messages);
   return Promise.resolve({ ok: false, error: `مزود غير مدعوم: ${String(provider).slice(0, 40)}` });
 }

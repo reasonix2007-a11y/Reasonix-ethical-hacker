@@ -879,12 +879,13 @@ tailwind.config = {
         </div>
         <div class="border-t border-neon-purple/10"></div>
         <div class="space-y-2">
-          <div><div class="font-bold" data-i18n="set_ai_key">مفتاح AI API</div><div class="text-xs text-slate-500" data-i18n="set_ai_key_d">مفتاح مزود الذكاء الاصطناعي لتشغيل الوكيل الأمني (OpenAI / Gemini / Anthropic)</div></div>
+          <div><div class="font-bold" data-i18n="set_ai_key">مفتاح AI API</div><div class="text-xs text-slate-500" data-i18n="set_ai_key_d">مفتاح مزود الذكاء الاصطناعي لتشغيل الوكيل الأمني (OpenAI / Gemini / Anthropic / Cohere)</div></div>
           <div class="flex gap-2 items-center">
             <select id="set-ai-provider" class="bg-black/30 border border-neon-purple/30 rounded-lg px-3 py-2 text-sm w-40" aria-label="AI provider">
               <option value="openai">OpenAI</option>
               <option value="gemini">Gemini</option>
               <option value="anthropic">Anthropic</option>
+              <option value="cohere">Cohere</option>
             </select>
             <input id="set-ai-key" type="password" class="flex-1 bg-black/30 border border-neon-purple/30 rounded-lg px-3 py-2 text-sm font-mono2" placeholder="sk-..." autocomplete="off">
             <button data-action="toggle-ai-key-visibility" class="btn-ghost p-2 rounded-lg" title="إظهار/إخفاء">
@@ -1182,7 +1183,7 @@ async function restore(password){
       state.current=safeStoredScan(data.current);
       state.history=Array.isArray(data.history)?data.history.slice(0,8).map(safeStoredScan).filter(Boolean):[];
       state.baseline=safeStoredScan(data.baseline);
-      if(data.settings&&typeof data.settings==='object')state.settings={matrix:data.settings.matrix!==false,anim:data.settings.anim!==false,autoReport:data.settings.autoReport===true,defaultProfile:['quick','full','deep'].includes(data.settings.defaultProfile)?data.settings.defaultProfile:'full',aiProvider:['openai','gemini','anthropic'].includes(data.settings.aiProvider)?data.settings.aiProvider:'openai',aiApiKey:typeof data.settings.aiApiKey==='string'?data.settings.aiApiKey:''};
+      if(data.settings&&typeof data.settings==='object')state.settings={matrix:data.settings.matrix!==false,anim:data.settings.anim!==false,autoReport:data.settings.autoReport===true,defaultProfile:['quick','full','deep'].includes(data.settings.defaultProfile)?data.settings.defaultProfile:'full',aiProvider:['openai','gemini','anthropic','cohere'].includes(data.settings.aiProvider)?data.settings.aiProvider:'openai',aiApiKey:typeof data.settings.aiApiKey==='string'?data.settings.aiApiKey:''};
       if(data.lang==='ar'||data.lang==='en')state.lang=data.lang;
     }
     if(migratePlaintext)await persist();
@@ -1212,7 +1213,7 @@ const I18N={
   ai_title:'المساعد الأمني الذكي',ai_ready:'مرجع الأدوات المحلي جاهز',ai_clear:'محادثة جديدة',set_title:'الإعدادات',
   set_matrix:'خلفية Matrix',set_matrix_d:'تأثير مطر الحروف في الخلفية',set_anim:'التأثيرات الحركية',set_anim_d:'الومضات والحركات — عطّلها للأجهزة الضعيفة',
   set_auto:'فتح التقرير تلقائياً',set_auto_d:'الانتقال للتقرير عند انتهاء الفحص',set_profile:'نمط الفحص الافتراضي',set_profile_d:'يُطبق عند فتح صفحة الفاحص',set_light:'الوضع الفاتح',set_light_d:'يحوّل المنصة إلى التصميم نفسه بخلفية بيضاء',
-  set_save:'حفظ الإعدادات',set_wipe:'حذف كل البيانات',set_ai_key:'مفتاح AI API',set_ai_key_d:'مفتاح مزود الذكاء الاصطناعي لتشغيل الوكيل الأمني (OpenAI / Gemini / Anthropic)',set_ai_status_missing:'لم يُدخل مفتاح — الوكيل الأمني سيعمل بمرجع الأدوات المحلي فقط',set_ai_status_ok:'المفتاح محفوظ ✓ الوكيل الأمني جاهز',set_ai_save_failed:'تعذر حفظ المفتاح:',err_target:'هدف غير صالح — أدخل URL أو IP أو نطاقاً صحيحاً',
+  set_save:'حفظ الإعدادات',set_wipe:'حذف كل البيانات',set_ai_key:'مفتاح AI API',set_ai_key_d:'مفتاح مزود الذكاء الاصطناعي لتشغيل الوكيل الأمني (OpenAI / Gemini / Anthropic / Cohere)',set_ai_status_missing:'لم يُدخل مفتاح — الوكيل الأمني سيعمل بمرجع الأدوات المحلي فقط',set_ai_status_ok:'المفتاح محفوظ ✓ الوكيل الأمني جاهز',set_ai_save_failed:'تعذر حفظ المفتاح:',err_target:'هدف غير صالح — أدخل URL أو IP أو نطاقاً صحيحاً',
   rp_sum:'تم فحص الهدف {target} واكتشاف <b class="text-white">{n}</b> ثغرة، منها <b class="text-red-400">{crit}</b> حرجة و<b class="text-orange-300">{high}</b> عالية الخطورة. أُصلح <b class="text-emerald-400">{fixed}</b> حتى الآن. النتائج مرتبة حسب الأولوية — ابدأ بالحرجة فوراً وافتح تفاصيل كل ثغرة للوصول إلى الموقع الدقيق والكود المُصلح.',
   toast_welcome:'مرحباً بك في Reasonix — لوحة القيادة جاهزة',toast_settings:'تم حفظ الإعدادات ✓',toast_wipe:'تم مسح كل البيانات',
   toast_fixed:'تم وضع علامة «مُصلحة» ✓',toast_unfixed:'أُلغيت علامة الإصلاح',toast_copied:'تم النسخ ✓',toast_saving:'جارٍ تجهيز التقرير...',
@@ -1239,7 +1240,7 @@ const I18N={
   ai_title:'AI Security Assistant',ai_ready:'Local tool guide ready',ai_clear:'New chat',set_title:'Settings',
   set_matrix:'Matrix background',set_matrix_d:'Character rain effect',set_anim:'Animations',set_anim_d:'Disable on low-end devices',
   set_auto:'Auto-open report',set_auto_d:'Jump to report when scan completes',set_profile:'Default scan profile',set_profile_d:'Applied when opening the scanner page',set_light:'Light mode',set_light_d:'Use the same layout with a white background',
-  set_save:'Save settings',set_wipe:'Wipe all data',set_ai_key:'AI API Key',set_ai_key_d:'AI provider key to enable the security agent (OpenAI / Gemini / Anthropic)',set_ai_status_missing:'No key set — the agent will run with the local tools reference only',set_ai_status_ok:'Key saved ✓ Security agent ready',set_ai_save_failed:'Failed to save key:',err_target:'Invalid target — enter a valid URL, IP or domain',
+  set_save:'Save settings',set_wipe:'Wipe all data',set_ai_key:'AI API Key',set_ai_key_d:'AI provider key to enable the security agent (OpenAI / Gemini / Anthropic / Cohere)',set_ai_status_missing:'No key set — the agent will run with the local tools reference only',set_ai_status_ok:'Key saved ✓ Security agent ready',set_ai_save_failed:'Failed to save key:',err_target:'Invalid target — enter a valid URL, IP or domain',
   rp_sum:'Target {target}: <b class="text-white">{n}</b> findings — <b class="text-red-400">{crit}</b> critical and <b class="text-orange-300">{high}</b> high severity. <b class="text-emerald-400">{fixed}</b> remediated so far. Results are priority-ordered — start with criticals and open each finding for the exact location and patch code.',
   toast_welcome:'Welcome to Reasonix — dashboard ready',toast_settings:'Settings saved ✓',toast_wipe:'All data wiped',
   toast_fixed:'Marked as fixed ✓',toast_unfixed:'Fix flag removed',toast_copied:'Copied ✓',toast_saving:'Preparing report...',
@@ -3362,7 +3363,7 @@ async function saveSettings(){
   state.settings.matrix=$('#set-matrix').classList.contains('on');
   state.settings.anim=$('#set-anim').classList.contains('on');
   state.settings.autoReport=$('#set-auto').classList.contains('on');
-  state.settings.aiProvider=['openai','gemini','anthropic'].includes($('#set-ai-provider').value)?$('#set-ai-provider').value:'openai';
+  state.settings.aiProvider=['openai','gemini','anthropic','cohere'].includes($('#set-ai-provider').value)?$('#set-ai-provider').value:'openai';
   if (keyEl && keyEl.value.trim()) state.settings.aiApiKey='saved';
   updateAiKeyStatus();
   state.settings.defaultProfile=['quick','full','deep'].includes($('#scan-profile').value)?$('#scan-profile').value:'full';
@@ -3372,7 +3373,7 @@ function applySettings(){
   document.documentElement.classList.toggle('no-anim',!state.settings.anim);
   $('#matrix').style.display=state.settings.matrix?'':'none';
   setLightMode(state.settings.light===true);
-  const aiP=$('#set-ai-provider');if(aiP)aiP.value=['openai','gemini','anthropic'].includes(state.settings.aiProvider)?state.settings.aiProvider:'openai';
+  const aiP=$('#set-ai-provider');if(aiP)aiP.value=['openai','gemini','anthropic','cohere'].includes(state.settings.aiProvider)?state.settings.aiProvider:'openai';
   const aiK=$('#set-ai-key');if(aiK)aiK.value='';
   updateAiKeyStatus();
   const profile=['quick','full','deep'].includes(state.settings.defaultProfile)?state.settings.defaultProfile:'full';
@@ -3390,7 +3391,7 @@ async function loadAiKeyStatus(){
     const response = await fetch('/api/ai/key', { credentials:'same-origin' });
     if (!response.ok) return;
     const data = await response.json();
-    state.settings.aiProvider = ['openai','gemini','anthropic'].includes(data.provider) ? data.provider : 'openai';
+    state.settings.aiProvider = ['openai','gemini','anthropic','cohere'].includes(data.provider) ? data.provider : 'openai';
     state.settings.aiApiKey = data.hasKey ? 'saved' : '';
     state.settings.aiMaskedKey = data.maskedKey || '';
     const aiP=$('#set-ai-provider');if(aiP)aiP.value=state.settings.aiProvider;

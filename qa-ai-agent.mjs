@@ -85,6 +85,19 @@ assert.deepEqual(call.body.contents.map(content => content.role), ['user', 'mode
 reset({ body: { promptFeedback: { blockReason: 'SAFETY' } } });
 assert.match((await aiProviderCall('gemini', 'k', AI_SYSTEM_PROMPT, messages)).error, /SAFETY/u);
 
+/* ---- Cohere: v2 chat, Bearer auth, message.content[] text blocks ---- */
+reset({ body: { message: { role: 'assistant', content: [{ type: 'text', text: 'تقرير Cohere' }] }, finish_reason: 'COMPLETE' } });
+result = await aiProviderCall('cohere', 'co-test-key', AI_SYSTEM_PROMPT, messages);
+assert.deepEqual(result, { ok: true, text: 'تقرير Cohere', model: AI_MODELS.cohere });
+[call] = calls;
+assert.equal(call.url, 'https://api.cohere.com/v2/chat');
+assert.equal(call.headers.Authorization, 'Bearer co-test-key');
+assert.equal(call.body.model, AI_MODELS.cohere);
+assert.equal(call.body.messages[0].role, 'system');
+assert.deepEqual(call.body.messages.map(m => m.role), ['system', 'user', 'assistant', 'user']);
+reset({ status: 401, body: { message: 'invalid api token' } });
+assert.deepEqual(await aiProviderCall('cohere', 'bad', AI_SYSTEM_PROMPT, messages), { ok: false, error: 'invalid api token' });
+
 /* ---- OpenAI: system message first, configured model ---- */
 reset({ body: { model: 'gpt-4o-mini', choices: [{ message: { content: ' hello ' } }] } });
 result = await aiProviderCall('openai', 'sk-test', AI_SYSTEM_PROMPT, messages);
