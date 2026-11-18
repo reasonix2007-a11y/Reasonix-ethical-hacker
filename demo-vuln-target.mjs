@@ -11,8 +11,25 @@ const VULN_USERS = [
   { id: 2, email: 'user@demo.local', role: 'user' },
 ];
 
+// A scanning target must survive malformed requests ("//", bad escapes, odd methods)
+// that fuzzers and scanners send on purpose; one bad request must not stop the server.
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  try {
+    handleRequest(req, res);
+  } catch (error) {
+    if (res.headersSent) return res.destroy();
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    res.end('Bad request');
+  }
+});
+server.on('clientError', (error, socket) => {
+  if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+});
+
+function handleRequest(req, res) {
+  let url;
+  try { url = new URL(req.url, `http://127.0.0.1:${PORT}`); }
+  catch { url = new URL(`http://127.0.0.1:${PORT}/${String(req.url || '').replace(/^\/+/u, '')}`); }
   const path = url.pathname;
   const q = url.searchParams;
 
@@ -44,10 +61,15 @@ const server = http.createServer((req, res) => {
   if (path === '/product' || path === '/') {
     const id = q.get('id');
     if (id) {
-      // محاكاة SQLi: القيم الرقمية تعمل، حمولات الحقن تسبب خطأ SQL أو تغيّر السلوك
-      if (/^\d+$/.test(id)) {
-        const user = VULN_USERS[Number(id) % VULN_USERS.length];
-        res.end(`<html><head><title>Product ${id}</title></head><body><h1>Product #${id}</h1><p>Owner: ${user.email}</p></body></html>`);
+      // محاكاة SQLi: القيم الرقمية تعمل، شرط AND الصحيح/الخاطئ يغيّر الاستجابة (Boolean-based)،
+      // وحمولات الحقن الأخرى تسبب خطأ SQL — بيانات وهمية فقط، ولا توجد قاعدة بيانات حقيقية.
+      const booleanProbe = id.match(/^(\d+)\s+AND\s+(\d+)\s*=\s*(\d+)$/i);
+      if (/^\d+$/.test(id) || (booleanProbe && booleanProbe[2] === booleanProbe[3])) {
+        const productId = Number(booleanProbe ? booleanProbe[1] : id);
+        const user = VULN_USERS[productId % VULN_USERS.length];
+        return res.end(`<html><head><title>Product ${productId}</title></head><body><h1>Product #${productId}</h1><p>Owner: ${user.email}</p></body></html>`);
+      } else if (booleanProbe) {
+        return res.end('<html><head><title>No product</title></head><body><h1>No matching product</h1></body></html>');
       } else if (/(?:'|%27|--|union|select|sleep|or\s+1=1)/i.test(id)) {
         res.writeHead(500, { 'Content-Type': 'text/plain' });
         return res.end(`SQLSTATE[42000]: Syntax error or access violation: 1064 You have an error in your SQL syntax near '${id}'`);
@@ -147,6 +169,6 @@ const server = http.createServer((req, res) => {
 
   // صفحة رئيسية عادية
   res.end('<html><head><title>Demo Vulnerable App</title></head><body><h1>Demo Vulnerable App</h1><p>Use /product?id=1 و /api/user?id=1 و /admin/ و /?q=test</p></body></html>');
-});
+}
 
 server.listen(PORT, '127.0.0.1', () => console.log(`vulnerable demo target → http://127.0.0.1:${PORT}`));

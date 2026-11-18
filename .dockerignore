@@ -12,8 +12,9 @@
 node_modules
 __pycache__
 $/
-tools/venvs
-tools/repo-scanners
+# Local Windows toolchain (nmap.exe, bundled Python/Ruby, JDK...). The image installs
+# Linux tools from Kali/Go/pipx instead; the Dockerfile recreates tools/nikto/program.
+tools
 in/
 httpx/
 nuclei/
@@ -29,6 +30,9 @@ data/
 *.tar.gz
 *.png
 *.svg
+# The app serves these two logos at runtime (landing page, app shell, favicon).
+!reasonix-logo.svg
+!reasonix-mark.svg
 
 # ---- secrets & local state (never bake into an image) ----
 .env

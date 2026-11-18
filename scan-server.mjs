@@ -1774,7 +1774,7 @@ export async function completeArtifactToolReport(fileName, reportedTools) {
   return [...results, ...reportedTools.filter(tool => !knownIds.has(tool.id))];
 }
 
-const scannerHttpServer = http.createServer(async (rq, rs) => {
+async function handleScannerRequest(rq, rs) {
   const identity = trustedScanIdentity(rq);
   const clientIp = identity?.ip || rq.socket.remoteAddress;
   const owner = identity?.user || 'local';
@@ -1909,51 +1909,69 @@ const scannerHttpServer = http.createServer(async (rq, rs) => {
   }
   /* حماية الفحص السريع: حد معدل + قفل لكل هدف (بدون فحص مزدوج أو إغراق) */
   if (rq.url === '/quick-scan' && rq.method === 'POST') {
-    const now = Date.now();
-    for (const [key, entry] of QUICK_SCAN_RATE) if (entry.resetAt <= now) QUICK_SCAN_RATE.delete(key);
     const rateKey = identity?.ip || clientIp;
-    const rateEntry = QUICK_SCAN_RATE.get(rateKey);
-    if (rateEntry && rateEntry.count >= 5 && rateEntry.resetAt > now) {
-      rs.statusCode = 429;
-      return rs.end(JSON.stringify({ error: 'تم تجاوز الحد المسموح للفحص السريع؛ أعد المحاولة بعد دقيقة.' }));
-    }
+    const takeRateSlot = () => {
+      const now = Date.now();
+      for (const [key, entry] of QUICK_SCAN_RATE) if (entry.resetAt <= now) QUICK_SCAN_RATE.delete(key);
+      let rate = QUICK_SCAN_RATE.get(rateKey);
+      if (!rate) { rate = { count: 0, resetAt: now + 60_000 }; QUICK_SCAN_RATE.set(rateKey, rate); }
+      if (rate.count >= 5) return false;
+      rate.count++;
+      return true;
+    };
     let body = '';
     rq.on('data', chunk => { body += chunk; if (body.length > 4096) rq.destroy(); });
     rq.on('end', async () => {
+      let lockedDomain = null;
       try {
         const payload = JSON.parse(body || '{}');
         const target = normalizeScanTarget(payload?.target);
-        if (!target) return rs.end(JSON.stringify({ error: 'هدف غير صالح — أدخل نطاقاً أو عنوان IP صحيحاً' }));
-        /* فحص تجريبي بدون حساب وبدون قيود نطاق: أي هدف صالح (نطاق عام أو محلي) يُقبل.
-           الحماية تبقى عبر: حد معدل لكل IP + قفل هدف + تسجيل تدقيق. */
-        const scope = tenantScopeFor(target, identity?.tenantId || TENANT_ID);
+        if (!target) { rs.statusCode = 400; return rs.end(JSON.stringify({ error: 'هدف غير صالح — أدخل نطاقاً أو عنوان IP صحيحاً' })); }
+        /* الفحص السريع متاح قبل تسجيل الدخول، لكنه يبقى مقيداً بقائمة السماح الخادمية
+           (كما في SECURITY-OPERATIONS.md) + حد معدل لكل IP + قفل لكل هدف + سجل تدقيق. */
+        const tenantId = identity?.tenantId || TENANT_ID;
+        const scope = tenantScopeFor(target, tenantId);
+        if (!scope.ok) {
+          void auditLog({ action: 'quick-scan-refused-out-of-scope', owner, tenantId: tenantId || 'unconfigured', target, ip: clientIp, reason: scope.reason }).catch(() => {});
+          rs.statusCode = 403;
+          return rs.end(JSON.stringify({ error: 'target-outside-tenant-scope', reason: scope.reason }));
+        }
+        if (IS_PRODUCTION) {
+          const exposure = await externalToolTargetCheck(target);
+          if (!exposure.ok) {
+            void auditLog({ action: 'quick-scan-refused-non-public-target', owner, tenantId, target, ip: clientIp }).catch(() => {});
+            rs.statusCode = 403;
+            return rs.end(JSON.stringify({ error: 'target-not-public', reason: exposure.reason }));
+          }
+        }
         const domain = scope.domain || domainOf(target) || new URL(target).hostname;
         if (QUICK_SCAN_ACTIVE.has(domain)) {
           rs.statusCode = 409;
           return rs.end(JSON.stringify({ error: 'يوجد فحص سريع جارٍ على هذا الهدف بالفعل؛ انتظر انتهائه.' }));
         }
-        const rate = rateEntry || { count: 0, resetAt: now + 60_000 };
-        if (!rateEntry) QUICK_SCAN_RATE.set(rateKey, rate);
-        rate.count++;
-        const scopeDomain = domain;
-        void auditLog({ action: 'quick-scan-started', owner, tenantId: identity?.tenantId || 'unauthenticated', target, ip: clientIp, domain }).catch(() => {});
+        if (!takeRateSlot()) {
+          rs.statusCode = 429;
+          return rs.end(JSON.stringify({ error: 'تم تجاوز الحد المسموح للفحص السريع؛ أعد المحاولة بعد دقيقة.' }));
+        }
         QUICK_SCAN_ACTIVE.add(domain);
+        lockedDomain = domain;
+        void auditLog({ action: 'quick-scan-started', owner, tenantId: tenantId || 'unauthenticated', target, ip: clientIp, domain }).catch(() => {});
         const tools = [];
         const findings = [];
         /* --- Nmap --- */
         {
           const startedAt = Date.now();
-          const nmapPath = await whichTool('nmap') || path.join(TOOLS_DIR, 'nmap', 'nmap.exe');
-          if (!fsSync.existsSync(nmapPath)) {
-            tools.push({ id: 'nmap', name: 'nmap', installed: false, status: 'not-installed', note: 'فحص المنافذ والخدمات', output: 'Nmap غير مثبت في tools/nmap.' });
+          const nmapPath = await whichTool('nmap');
+          if (!nmapPath) {
+            tools.push({ id: 'nmap', name: 'nmap', installed: false, status: 'not-installed', note: 'فحص المنافذ والخدمات', output: 'Nmap غير مثبت في بيئة التشغيل الحالية.' });
           } else {
-            const r = await execTool(nmapPath, nmapArgs(target), { timeout: 180000, env: { NMAPDIR: path.join(TOOLS_DIR, 'nmap') } });
+            const r = await execTool(nmapPath, nmapArgs(target), { timeout: 180000, env: nmapToolEnv() });
             const status = r.killed ? 'timeout' : (r.error || r.code !== 0) ? 'error' : 'ok';
             const extra = status === 'ok' ? parseNmapXml(r.stdout, target) : [];
             findings.push(...extra);
             tools.push({ id: 'nmap', name: 'nmap', installed: true, status,
               command: redactScanSecrets(displayCommand('nmap', nmapArgs(target))),
-              note: 'فحص محدود لأكثر 100 منفذ وإصدارات الخدمات (سكربتات safe فقط)',
+              note: 'فحص محدود لأكثر 100 منفذ وإصدارات الخدمات (سكربتات NSE الافتراضية الآمنة فقط)',
               elapsed: Date.now() - startedAt,
               output: status === 'ok'
                 ? `Nmap: ${extra.length} منفذ مفتوح (مؤشر جرد وليس ثغرة).`
@@ -1964,37 +1982,28 @@ const scannerHttpServer = http.createServer(async (rq, rs) => {
         {
           const startedAt = Date.now();
           const hasParams = [...new URL(target).searchParams.keys()].length > 0;
-          const pythonPath = path.join(TOOLS_DIR, 'python', 'python.exe');
-          const sqlmapPath = path.join(TOOLS_DIR, 'sqlmap', 'sqlmap.py');
+          const sqlmap = hasParams ? await resolveSqlmapCommand() : null;
           if (!hasParams) {
             tools.push({ id: 'sqlmap', name: 'sqlmap', installed: true, status: 'not-applicable',
               note: 'اختبار SQL injection محدود', output: 'sqlmap يحتاج رابطاً يحتوي معاملات استعلام (مثل ?id=1)؛ تم تخطيه لهذا الهدف.' });
-          } else if (!fsSync.existsSync(pythonPath) || !fsSync.existsSync(sqlmapPath)) {
-            tools.push({ id: 'sqlmap', name: 'sqlmap', installed: false, status: 'not-installed', note: 'اختبار SQL injection محدود', output: 'sqlmap أو Python غير مثبتين محلياً.' });
+          } else if (!sqlmap) {
+            tools.push({ id: 'sqlmap', name: 'sqlmap', installed: false, status: 'not-installed', note: 'اختبار SQL injection محدود', output: 'sqlmap غير مثبت في بيئة التشغيل الحالية.' });
           } else {
-            const args = [sqlmapPath, '-u', target, '--batch', '--smart', '--level=1', '--risk=1',
-              '--threads=1', '--timeout=5', '--retries=1', '--technique=BEU', '--forms=false', '--crawl=0',
-              '--output-dir', path.join(os.tmpdir(), 'reasonix-quickscan'), '-v', '0'];
-            const r = await execTool(pythonPath, args, { timeout: 120000 });
+            const sqlmapArgs = ['-u', target, '--batch', '--smart', '--level=1', '--risk=1',
+              '--threads=1', '--timeout=5', '--retries=1', '--technique=BEU', '--flush-session',
+              '--output-dir', path.join(os.tmpdir(), 'reasonix-quickscan'), '-v', '1'];
+            const args = [...sqlmap.prefix, ...sqlmapArgs];
+            const r = await execTool(sqlmap.bin, args, { timeout: 120000 });
             const status = r.killed ? 'timeout' : (r.error && !r.stdout) ? 'error' : 'ok';
-            const stdout = r.stdout || '';
-            const injectable = [...stdout.matchAll(/Type:\s*([^\r\n]+)\s*Title:\s*([^\r\n]+)\s*Payload:\s*([^\r\n]+)/giu)].slice(0, 5);
-            const paramMatch = stdout.match(/Parameter:\s*([^\r\n]+)/i);
-            for (const hit of injectable) {
-              const parameter = String(paramMatch?.[1] || 'input').replace(/[^a-zA-Z0-9_.[\]-]/gu, '').slice(0, 100) || 'input';
-              const technique = String(hit[1]).trim().slice(0, 80);
-              const evidence = [`Parameter: ${parameter}`, `Technique: ${technique}`, `Payload: ${String(hit[3]).trim().slice(0, 200)}`, 'لم يُستخرج أي محتوى من قاعدة البيانات.'];
-              findings.push({ k: `sql-injection-quick-${parameter.toLowerCase()}`, sev: 'high', cwe: 'CWE-89', cvss: 0,
-                title: `إشارة SQL injection في المعامل "${parameter}" (sqlmap)`,
-                desc: 'أبلغ sqlmap عن نجاح إحدى تقنيات الحقن المحصورة (Boolean/Error/Union). تحقق يدوياً قبل اعتماد النتيجة كثغرة مؤكدة.',
-                fix: ['استخدم استعلامات معلمة (parameterized queries) وتحقق من نوع المدخل.'],
-                ep: target.slice(0, 500), evidence, real: true, source: 'sqlmap (local CLI)' });
-            }
-            tools.push({ id: 'sqlmap', name: 'sqlmap', installed: true, status: status === 'ok' && !injectable.length ? 'ok' : status,
-              command: redactScanSecrets(displayCommand('python', args)),
+            const parsedSqlmap = parseSqlmapCliFindings(r.stdout || '', target);
+            findings.push(...parsedSqlmap.findings);
+            tools.push({ id: 'sqlmap', name: 'sqlmap', installed: true, status,
+              command: redactScanSecrets(displayCommand(sqlmap.display, sqlmapArgs)),
               note: 'فحص Boolean/Error/Union محدود؛ لا استخراج بيانات', elapsed: Date.now() - startedAt,
               output: status === 'ok'
-                ? (injectable.length ? `sqlmap: ${injectable.length} إشارة حقن محتملة.` : 'sqlmap اكتمل دون إشارات حقن ضمن الحدود المسموحة.')
+                ? (parsedSqlmap.confirmed ? `sqlmap: ${parsedSqlmap.confirmed} تقنية حقن مؤكدة.`
+                  : parsedSqlmap.heuristic ? `sqlmap: مؤشر استدلالي على ${parsedSqlmap.heuristic} معامل دون تأكيد تقنية حقن.`
+                    : 'sqlmap اكتمل دون إشارات حقن ضمن الحدود المسموحة.')
                 : `تعذر تشغيل sqlmap: ${String(r.error || r.stderr || `exit ${r.code}`).slice(0, 400)}` });
           }
         }
@@ -2006,14 +2015,15 @@ const scannerHttpServer = http.createServer(async (rq, rs) => {
         rs.statusCode = error instanceof SyntaxError ? 400 : 500;
         rs.end(JSON.stringify({ error: error instanceof SyntaxError ? 'invalid-json' : String(error?.message || 'quick-scan failed').slice(0, 300) }));
       } finally {
-        try { QUICK_SCAN_ACTIVE.delete(scopeDomain); } catch { }
+        // Always release the per-target lock, including on errors.
+        if (lockedDomain) QUICK_SCAN_ACTIVE.delete(lockedDomain);
       }
     });
     return;
   }
   if (rq.url === '/scan/start' && rq.method === 'POST') {
     let body = '';
-    rq.on('data', chunk => body += chunk);
+    rq.on('data', chunk => { body += chunk; if (body.length > 65_536) rq.destroy(); });
     rq.on('end', async () => {
       try {
         const payload = JSON.parse(body);
@@ -2024,6 +2034,7 @@ const scannerHttpServer = http.createServer(async (rq, rs) => {
           activeTestsConfirmed: payload?.activeTestsConfirmed,
         });
         if (!target) {
+          rs.statusCode = 400;
           rs.end(JSON.stringify({ error: 'هدف غير صالح — أدخل نطاقاً صحيحاً مثل example.com' }));
           return;
         }
@@ -2123,7 +2134,7 @@ const scannerHttpServer = http.createServer(async (rq, rs) => {
   }
   if (rq.url === '/scan' && rq.method === 'POST') {
     let body = '';
-    rq.on('data', c => body += c);
+    rq.on('data', c => { body += c; if (body.length > 65_536) rq.destroy(); });
     rq.on('end', async () => {
       try {
         const payload = JSON.parse(body);
@@ -2134,6 +2145,7 @@ const scannerHttpServer = http.createServer(async (rq, rs) => {
           activeTestsConfirmed: payload?.activeTestsConfirmed,
         });
         if (!target) {
+          rs.statusCode = 400;
           rs.end(JSON.stringify({ error: 'هدف غير صالح — أدخل نطاقاً صحيحاً مثل example.com' }));
           return;
         }
@@ -2170,6 +2182,16 @@ const scannerHttpServer = http.createServer(async (rq, rs) => {
     return;
   }
   rs.end(JSON.stringify({ error: 'POST /scan {target}' }));
+}
+// One failing request (aborted upload, unexpected input) must never stop the scanner.
+const scannerHttpServer = http.createServer((rq, rs) => {
+  handleScannerRequest(rq, rs).catch(error => {
+    console.error('scan-server request failed:', rq.method, String(rq.url || '').slice(0, 200), error?.message || error);
+    if (rs.headersSent) { rs.destroy(); return; }
+    rs.statusCode = 500;
+    rs.setHeader('Content-Type', 'application/json; charset=utf-8');
+    rs.end(JSON.stringify({ error: 'scanner-request-failed' }));
+  });
 });
 scannerHttpServer.on('error', error => console.error('scan-server listen error:', error.message));
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -2729,7 +2751,7 @@ const TOOL_DEFS = [
   { id: 'autonomous-crawler', bin: 'reasonix-autonomous-crawler', timeout: 30000, args: () => [],
     note: 'Bounded anonymous/same-origin GET crawling; reads links, sitemap and JavaScript literals, catalogs forms without submitting them, and respects access restrictions.' },
   { id: 'nmap', bin: 'nmap', timeout: 600000, args: nmapArgs,
-    note: 'فحص محدود لأكثر 100 منفذ، إصدارات الخدمات، وسكربتات NSE المصنفة safe؛ لا يعد المنفذ المفتوح ثغرة.' },
+    note: 'فحص محدود لأكثر 100 منفذ، إصدارات الخدمات، وسكربتات NSE الافتراضية الآمنة (default+safe) دون بث على الشبكة أو استعلامات خارجية؛ لا يعد المنفذ المفتوح ثغرة.' },
   { id: 'nikto', bin: 'nikto', timeout: 300000, args: t => ['-config', path.join(TOOLS_DIR, 'nikto', 'program', 'nikto.conf.default'), '-h', target(t), '-nointeractive', '-Tuning', 'xb'],
     note: 'فحص إعدادات الخادم والملفات الخطرة' },
   { id: 'sqlmap', bin: 'sqlmap-api', timeout: 120000, args: () => [],
@@ -2738,7 +2760,7 @@ const TOOL_DEFS = [
     note: 'OWASP ZAP local API — opt-in same-origin spider and passive scan only; active scan is not run.' },
   { id: 'heuristic-fuzzer', bin: 'reasonix-heuristic-fuzzer', timeout: 30000, args: () => [],
     note: 'Opt-in only in Deep profile: sequential benign GET probes; stops on 401, 403, 429, or 5xx and never attempts bypass or extraction.' },
-  { id: 'nuclei', bin: 'nuclei', timeout: 600000, args: t => ['-u', target(t), '-silent', '-jsonl', '-omit-raw', '-severity', 'low,medium,high,critical', '-rate-limit', '10', '-no-interactsh', '-nc'],
+  { id: 'nuclei', bin: 'nuclei', timeout: 600000, args: t => ['-u', target(t), '-silent', '-jsonl', '-omit-raw', '-severity', 'low,medium,high,critical', '-rate-limit', '25', '-no-interactsh', '-nc'],
     note: 'فحص القوالب للثغرات' },
   { id: 'whatweb', bin: 'whatweb', timeout: 90000, args: t => ['--no-errors', '-q', target(t)],
     note: 'بصمة التقنيات' },
@@ -2998,14 +3020,58 @@ function parsedTarget(t) { try { return new URL(t.startsWith('http') ? t : 'http
 function host(t) { return parsedTarget(t)?.hostname || t; }
 function target(t) { return t.startsWith('http') ? t : 'https://' + t; }
 function authority(t) { const u = new URL(target(t)); return u.host; }
+/* Target-focused NSE set: the default+safe scripts only. The broad "safe" category also
+   runs LAN broadcast discovery (DHCP/UPnP/IGMP) and "external" lookups that send the
+   target to third-party services, which is noisy, slow (~5x) and out of scope. */
+const NMAP_SCRIPT_SELECTION = 'default and safe and not broadcast and not external';
 function nmapArgs(t) {
   const u = parsedTarget(t);
-  if (!u) return ['-Pn', '-sT', '-sV', '--script', 'safe', '-T4', '--top-ports', '100', '-oX', '-', host(t)];
+  if (!u) return ['-Pn', '-sT', '-sV', '--script', NMAP_SCRIPT_SELECTION, '-T4', '--top-ports', '100', '-oX', '-', host(t)];
   const hostname = u.hostname.replace(/^\[|\]$/g, '');
-  return ['-Pn', '-sT', '-sV', '--script', 'safe', '-T4', ...(u.port ? ['-p', u.port] : ['--top-ports', '100']), '-oX', '-', hostname];
+  return ['-Pn', '-sT', '-sV', '--script', NMAP_SCRIPT_SELECTION, '-T4', ...(u.port ? ['-p', u.port] : ['--top-ports', '100']), '-oX', '-', hostname];
 }
 const TLS_TOOL_IDS = new Set(['testssl', 'sslscan']);
 const PASSIVE_DOMAIN_TOOL_IDS = new Set(['subfinder', 'theharvester', 'sublist3r', 'amass', 'assetfinder']);
+
+/* External tools open their own sockets and bypass guardedLookup, so in production
+   they only run when the target resolves exclusively to public addresses. */
+async function externalToolTargetCheck(targetUrl) {
+  const parsed = parsedTarget(targetUrl);
+  if (!parsed) return { ok: false, reason: 'تعذر تحديد عنوان الهدف.' };
+  try {
+    const records = await lookupTarget(parsed.hostname);
+    if (records.some(record => !isPublicAddress(record.address)))
+      return { ok: false, reason: 'الهدف يُحل إلى عنوان غير عام؛ لا تُشغّل الأدوات الخارجية على العناوين الداخلية.' };
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: `تعذر التحقق من عنوان الهدف قبل تشغيل الأدوات الخارجية: ${String(error?.code || error?.message || error).slice(0, 160)}` };
+  }
+}
+
+/* Per-tool runtime cap. REASONIX_TOOL_TIMEOUT_SCALE=0 removes the cap entirely. */
+const TOOL_TIMEOUT_SCALE = (() => {
+  const raw = String(process.env.REASONIX_TOOL_TIMEOUT_SCALE ?? '').trim();
+  const value = Number(raw);
+  return raw && Number.isFinite(value) && value >= 0 ? value : 1;
+})();
+function toolTimeoutFor(def, profile) {
+  if (!TOOL_TIMEOUT_SCALE) return 0;
+  return Math.round((def.timeout || 300000) * TOOL_TIMEOUT_SCALE * (profile === 'deep' ? 2 : 1));
+}
+function existingDirEnv(name, dir) {
+  try { return fsSync.statSync(dir).isDirectory() ? { [name]: dir } : {}; } catch { return {}; }
+}
+const nmapToolEnv = () => existingDirEnv('NMAPDIR', path.join(TOOLS_DIR, 'nmap'));
+
+/* sqlmap CLI: bundled Windows copy (tools/python + tools/sqlmap) or the system package (Kali/Linux). */
+async function resolveSqlmapCommand() {
+  const bundledPython = path.join(TOOLS_DIR, 'python', process.platform === 'win32' ? 'python.exe' : path.join('bin', 'python3'));
+  const bundledScript = path.join(TOOLS_DIR, 'sqlmap', 'sqlmap.py');
+  if (fsSync.existsSync(bundledPython) && fsSync.existsSync(bundledScript))
+    return { bin: bundledPython, prefix: [bundledScript], display: 'sqlmap' };
+  const installed = await whichTool('sqlmap');
+  return installed ? { bin: installed, prefix: [], display: 'sqlmap' } : null;
+}
 
 export function passiveDomainToolSkipReason(id, targetUrl) {
   if (!PASSIVE_DOMAIN_TOOL_IDS.has(id)) return '';
@@ -3046,8 +3112,22 @@ const localToolPath = bin => {
   } catch { }
   return null;
 };
-const wslToolPath = bin => new Promise(resolve => {
-  if (process.platform !== 'win32') return resolve(null);
+/* WSL can hang indefinitely on some Windows machines. Probe it once with a short
+   timeout and skip every WSL lookup afterwards when it is not responsive. */
+let wslAvailability = null;
+function wslAvailable() {
+  if (process.platform !== 'win32' || process.env.REASONIX_DISABLE_WSL === 'true') return Promise.resolve(false);
+  if (!fsSync.existsSync(wslExecutable())) return Promise.resolve(false);
+  wslAvailability ||= new Promise(resolve => {
+    execFile(wslExecutable(), ['--distribution', wslDistro(), '--exec', 'true'], { timeout: 15000, windowsHide: true }, error => {
+      if (error) console.warn(`WSL distribution "${wslDistro()}" is not responding; Linux-only tools will be reported as not installed. (${String(error.message).slice(0, 160)})`);
+      resolve(!error);
+    });
+  });
+  return wslAvailability;
+}
+const wslToolPath = bin => new Promise(async resolve => {
+  if (process.platform !== 'win32' || !(await wslAvailable())) return resolve(null);
   const safeBin = String(bin).replace(/[^A-Za-z0-9_.+-]/gu, '');
   if (!safeBin) return resolve(null);
   execFile(wslExecutable(), [
@@ -3070,7 +3150,7 @@ const whichTool = bin => new Promise(async resolve => {
     const wslTool = await wslToolPath(bin);
     if (wslTool) return resolve(wslTool);
   }
-  if (bin === 'nessusd') {
+  if (bin === 'nessusd' && await wslAvailable()) {
     const wslNessus = await new Promise(resolve => {
       execFile(wslExecutable(), ['--distribution', wslDistro(), '--exec', 'bash', '-lc',
         'test -x /opt/nessus/sbin/nessusd && printf /opt/nessus/sbin/nessusd'],
@@ -3151,7 +3231,7 @@ const whichTool = bin => new Promise(async resolve => {
   /* Last resort on Windows: use the configured WSL distribution without elevating to root. */
   if (process.platform === 'win32') {
     const wsl = wslExecutable();
-    if (!fsSync.existsSync(wsl)) return findOnHost();
+    if (!(await wslAvailable())) return findOnHost();
     const safeBin = String(bin).replace(/[^A-Za-z0-9_.+-]/gu, '');
     if (!safeBin) return findOnHost();
     execFile(wsl, ['--distribution', wslDistro(), '--exec', 'bash', '-lc', `tool="$(command -v -- '${safeBin}' 2>/dev/null)" && test -x "$tool" && printf '%s' "$tool"`], { timeout: 30000, windowsHide: true }, (e, so) => {
@@ -3160,7 +3240,15 @@ const whichTool = bin => new Promise(async resolve => {
     });
     return;
   }
-  try { findOnHost(); } catch { resolve(null); }
+  /* Linux/macOS: Debian/Kali ship some tools without the upstream ".sh" suffix
+     (testssl.sh → testssl), so try the known aliases in order. */
+  const lookup = name => new Promise(done => execFile('which', [name], { timeout: 5000 }, (e, so) =>
+    done(!e && so.trim() ? so.trim().split(/\r?\n/)[0] : null)));
+  for (const name of ({ 'testssl.sh': ['testssl.sh', 'testssl'] }[bin] || [bin])) {
+    const found = await lookup(name).catch(() => null);
+    if (found) return resolve(found);
+  }
+  resolve(null);
 });
 
 function execTool(toolBin, toolArgs, opts = {}) {
@@ -3223,7 +3311,7 @@ function checkTool(bin) {
     const executable = await whichTool(bin);
     if (!executable) return { executable: null, installed: false, version: '' };
     if (bin === 'x64dbg') return { executable, installed: true, runnable: process.platform === 'win32', version: 'Windows debugger package installed' };
-    let command = executable, args = ({ nikto: ['-config', path.join(TOOLS_DIR, 'nikto', 'program', 'nikto.conf.default'), '-Version'], gobuster: ['--version'], ffuf: ['-V'], subfinder: ['-version'], amass: ['-version'], assetfinder: ['-h'], 'testssl.sh': ['--version'], theHarvester: ['-h'], wfuzz: ['--version'], ghidra: ['-version'], wireshark: ['--version'], 'kube-hunter': ['--help'], kr: ['version'] }[bin] || ['--version']);
+    let command = executable, args = ({ nikto: ['-config', path.join(TOOLS_DIR, 'nikto', 'program', 'nikto.conf.default'), '-Version'], gobuster: ['--version'], ffuf: ['-V'], subfinder: ['-version'], amass: ['-version'], assetfinder: ['-h'], 'testssl.sh': ['--version'], theHarvester: ['-h'], wfuzz: ['--version'], ghidra: ['-version'], wireshark: ['--version'], 'kube-hunter': ['--help'], kr: ['version'], objection: ['version'], r2: ['-v'], radare2: ['-v'], vol: ['-h'] }[bin] || ['--version']);
     let env = {};
     if (executable.startsWith('NODE:')) { command = process.execPath; args = [executable.slice(5), '--version']; }
     if (executable.startsWith('JAVA:')) { const [java, jar] = executable.slice(5).split('|'); command = java; args = ['-jar', jar, bin === 'jadx' ? '--version' : '--version']; }
@@ -3351,6 +3439,64 @@ function parseWapitiReport(report, targetUrl) {
     }
   }
   return findings;
+}
+
+/* Parse sqlmap CLI stdout (-v 1): the injection-point summary
+   ("Parameter: id (GET)" followed by Type/Title/Payload blocks) and, when nothing
+   was confirmed, the heuristic "might be injectable" signal. Never extracts data. */
+export function parseSqlmapCliFindings(stdout, targetUrl) {
+  const text = String(stdout || '');
+  const endpoint = String(targetUrl || '').slice(0, 500);
+  const injectable = [];
+  let currentParameter = null, pending = null;
+  for (const line of text.split(/\r?\n/u)) {
+    const parameterLine = line.match(/^\s*Parameter:\s*([^\s(]+)(?:\s*\(([^)]{1,40})\))?/u);
+    if (parameterLine) {
+      currentParameter = {
+        name: parameterLine[1].replace(/[^a-zA-Z0-9_.[\]-]/gu, '').slice(0, 100) || 'input',
+        place: String(parameterLine[2] || 'GET').replace(/[^A-Za-z0-9 _-]/gu, '').slice(0, 20),
+      };
+      pending = null;
+      continue;
+    }
+    const field = line.match(/^\s*(Type|Title|Payload):\s*(.+)$/u);
+    if (!field || !currentParameter) continue;
+    if (field[1] === 'Type') pending = { parameter: currentParameter, technique: field[2].trim().slice(0, 80) };
+    else if (pending && field[1] === 'Title') pending.title = field[2].trim().slice(0, 160);
+    else if (pending && field[1] === 'Payload') { pending.payload = field[2].trim().slice(0, 200); injectable.push(pending); pending = null; }
+  }
+  const byParameter = new Map();
+  for (const hit of injectable.slice(0, 10)) {
+    const key = `${hit.parameter.place}:${hit.parameter.name}`;
+    if (!byParameter.has(key)) byParameter.set(key, { parameter: hit.parameter, hits: [] });
+    byParameter.get(key).hits.push(hit);
+  }
+  const findings = [...byParameter.values()].slice(0, 5).map(({ parameter, hits }) => ({
+    k: `sql-injection-quick-${parameter.name.toLowerCase()}`, sev: 'high', cwe: 'CWE-89', cvss: 0,
+    title: `SQL injection في المعامل "${parameter.name}" (${parameter.place}) — أكّدها sqlmap`,
+    desc: `أكّد sqlmap نجاح ${hits.length} تقنية حقن محصورة (${hits.map(hit => hit.technique).join('، ')}) دون استخراج بيانات. راجع الدليل وأعد التحقق يدوياً ضمن النطاق المصرح به.`,
+    fix: ['استخدم استعلامات معلمة (parameterized queries) أو ORM آمن بدل دمج المدخلات في نص SQL.', 'تحقق من نوع المدخل (مثل رقم صحيح) وارفض ما عداه.', 'امنح حساب قاعدة البيانات أقل صلاحيات ممكنة.'],
+    ep: endpoint, real: true, source: 'sqlmap (local CLI)',
+    evidence: [`Parameter: ${parameter.name} (${parameter.place})`,
+      ...hits.flatMap(hit => [`Technique: ${hit.technique}`, `Payload: ${hit.payload}`]),
+      'لم يُستخرج أي محتوى من قاعدة البيانات.'],
+  }));
+  /* sqlmap's heuristic check reacts to DBMS error behaviour; report it as an
+     unconfirmed signal only when no injection technique was confirmed. */
+  const heuristics = injectable.length ? [] : [...text.matchAll(
+    /heuristic \(basic\) test shows that (\S+) parameter '([^']{1,100})' might be (?:SQL )?injectable(?: \(possible DBMS: '([^']{1,40})'\))?/giu)].slice(0, 5);
+  for (const hit of heuristics) {
+    const place = String(hit[1]).replace(/[^A-Za-z0-9_-]/gu, '').slice(0, 20) || 'GET';
+    const parameter = String(hit[2]).replace(/[^a-zA-Z0-9_.[\]-]/gu, '').slice(0, 100) || 'input';
+    findings.push({ k: `sql-injection-heuristic-${parameter.toLowerCase()}`, sev: 'medium', cwe: 'CWE-89', cvss: 0,
+      title: `مؤشر أولي على SQL injection في المعامل "${parameter}" (اختبار sqlmap الاستدلالي)`,
+      desc: 'استجاب التطبيق لاختبار sqlmap الاستدلالي بسلوك يشبه أخطاء قاعدة البيانات، لكن تقنيات الحقن المحصورة لم تؤكد الثغرة. غالباً يكشف التطبيق رسائل خطأ SQL؛ تحقق يدوياً وأعد الفحص بالنمط العميق.',
+      fix: ['استخدم استعلامات معلمة (parameterized queries) وتحقق من نوع المدخل.', 'لا تعرض رسائل أخطاء قاعدة البيانات للمستخدم؛ سجّلها داخلياً فقط.'],
+      ep: endpoint, real: true, source: 'sqlmap heuristic (local CLI)',
+      evidence: [`Parameter: ${parameter} (${place})`, hit[3] ? `Possible DBMS: ${String(hit[3]).slice(0, 40)}` : 'Possible DBMS: unknown',
+        'Confirmed techniques: none (Boolean/Error/Union بالحدود المسموحة)', 'لم يُستخرج أي محتوى من قاعدة البيانات.'] });
+  }
+  return { findings, confirmed: injectable.length, heuristic: heuristics.length };
 }
 
 export function parseFfufOutput(output, targetUrl) {
@@ -3723,8 +3869,17 @@ export async function runAutonomousCrawler(
     }
   }
 
-  const findings = [...cookieObservations.values()].slice(0, 30).map(cookie => ({
-    k: `autonomous-cookie-flags-${crypto.createHash('sha256').update(`${cookie.name}|${cookie.endpoint}`).digest('hex').slice(0, 12)}`,
+  // One finding per cookie name and missing-attribute set, listing every endpoint that set it,
+  // instead of repeating the same observation for each crawled page.
+  const cookieGroups = new Map();
+  for (const cookie of cookieObservations.values()) {
+    const key = `${cookie.name}|${[...cookie.missing].sort().join(',')}`;
+    const group = cookieGroups.get(key);
+    if (group) { if (group.endpoints.length < 10) group.endpoints.push(cookie.endpoint); group.sessionLike ||= cookie.sessionLike; }
+    else cookieGroups.set(key, { ...cookie, endpoints: [cookie.endpoint] });
+  }
+  const findings = [...cookieGroups.values()].slice(0, 30).map(cookie => ({
+    k: `autonomous-cookie-flags-${crypto.createHash('sha256').update(`${cookie.name}|${cookie.missing.join(',')}`).digest('hex').slice(0, 12)}`,
     sev: cookie.sessionLike ? 'low' : 'info',
     cwe: cookie.missing.includes('HttpOnly') ? 'CWE-1004' : cookie.missing.includes('Secure') ? 'CWE-614' : 'CWE-352',
     cvss: 0,
@@ -3733,7 +3888,7 @@ export async function runAutonomousCrawler(
     fix: ['Confirm whether the cookie carries authentication or sensitive state, then apply Secure on HTTPS, HttpOnly when JavaScript access is unnecessary, and an appropriate SameSite policy.'],
     ep: cookie.endpoint,
     param: cookie.name,
-    evidence: [`Anonymous GET ${cookie.endpoint}`, `Cookie name: ${cookie.name}; value intentionally not retained.`, `Missing attributes: ${cookie.missing.join(', ')}`],
+    evidence: [`Anonymous GET ${cookie.endpoints.join(', ')}`, `Cookie name: ${cookie.name}; value intentionally not retained.`, `Missing attributes: ${cookie.missing.join(', ')}`],
     source: toolName,
     evidenceDetail: createEvidenceObject({
       vulnerabilityType: 'cookie-security-attribute-observation',
@@ -3800,12 +3955,14 @@ async function runToolSuite(targetUrl, onProgress, requestedProfile = 'full', se
   const authCapableTools = new Set(['nuclei', 'ffuf', 'httpx', 'sqlmap']);
   const results = [];
   const emit = event => { if (onProgress) onProgress({ ...event, at: Date.now() }); };
-  if (IS_PRODUCTION) {
+  // In production, external tools run only when the target resolves to public addresses.
+  const exposure = IS_PRODUCTION ? await externalToolTargetCheck(targetUrl) : { ok: true };
+  if (!exposure.ok) {
     const crawl = await runCrawlerSafely(targetUrl, profile, emit);
     results.push(crawl.tool);
     for (const def of TOOL_DEFS) {
       if (def.id === 'autonomous-crawler') continue;
-      const reason = 'معطّلة في وضع الإنتاج لأن الأدوات الخارجية تتجاوز فحص اتصال الشبكة الآمن.';
+      const reason = exposure.reason;
       const result = { id: def.id, name: def.bin, note: reason, output: `سبب عدم الفحص: ${reason}`, installed: false, status: 'disabled' };
       results.push(result);
       emit({ type: 'tool', ...result });
@@ -3875,10 +4032,17 @@ async function runToolSuite(targetUrl, onProgress, requestedProfile = 'full', se
       const [ruby, script] = toolPath.slice(5).split('|');
       binCmd = ruby; args = [script, '--no-errors', '-q', targetUrl];
     } else if (def.id === 'nmap') {
-      extraEnv = { NMAPDIR: path.join(TOOLS_DIR, 'nmap') };
+      extraEnv = nmapToolEnv();
       args = nmapArgs(targetUrl);
     } else if (def.id === 'nuclei') {
-      extraEnv = { NUCLEI_TEMPLATES_DIR: path.join(TOOLS_DIR, 'nuclei', 'nuclei-templates-main') };
+      extraEnv = existingDirEnv('NUCLEI_TEMPLATES_DIR', path.join(TOOLS_DIR, 'nuclei', 'nuclei-templates-main'));
+      // Running every template cannot finish inside the runtime cap; focus on high-signal
+      // template groups (exposed files/configs, misconfigurations, tech) and add CVEs in Deep.
+      const templateGroups = profile === 'deep'
+        ? ['http/exposures/', 'http/misconfiguration/', 'http/cves/', 'http/vulnerabilities/']
+        : ['http/exposures/', 'http/misconfiguration/'];
+      for (const group of templateGroups) args.push('-t', group);
+      args.push('-duc');
       for (const [name, value] of Object.entries(scanOptions.headers || {})) args.push('-H', `${name}: ${value}`);
       if (scanOptions.proxy) args.push('-p', scanOptions.proxy);
     } else if (def.id === 'ffuf') {
@@ -3905,9 +4069,10 @@ async function runToolSuite(targetUrl, onProgress, requestedProfile = 'full', se
     if (profile === 'deep' && def.id === 'gobuster') stdin = `${stdin || ''}admin.php\nbackup.zip\nserver-status\napi-docs\nswagger.json\nrobots.txt\nsitemap.xml\n`;
     const command = redactScanSecrets(displayCommand(def.bin, args));
     emit({ type: 'tool', id: def.id, name: def.bin, status: 'running', installed: true, command });
-    // No runtime cap for scan tools; the authenticated owner can still cancel the job.
+    // Bounded runtime per tool (doubled for Deep); partial output is kept on timeout,
+    // and the authenticated owner can still cancel the whole job at any time.
     const r = await execTool(binCmd, args, {
-      timeout: 0, stdin, env: extraEnv, cwd: toolCwd,
+      timeout: toolTimeoutFor(def, profile), stdin, env: extraEnv, cwd: toolCwd,
       onOutput: ({ stream, text }) => emit({ type: 'tool-output', id: def.id, name: def.bin, status: 'output', stream, text: redactScanSecrets(text) }),
       maxLiveOutputBytes: 24000,
     });
@@ -3934,7 +4099,14 @@ async function runToolSuite(targetUrl, onProgress, requestedProfile = 'full', se
       await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
     throwIfScanAborted();
-    const status = r.killed ? 'timeout' : r.error || r.code !== 0 ? 'error' : 'ok';
+    let status = r.killed ? 'timeout' : r.error || r.code !== 0 ? 'error' : 'ok';
+    // gobuster aborts on catch-all servers (200 for every path); that is a property of the
+    // target, not a tool failure — the built-in soft-404 calibration covers these routes.
+    if (def.id === 'gobuster' && status === 'error' &&
+        /matches the provided options for non existing urls/iu.test(`${r.stderr}\n${r.stdout}\n${r.error}`)) {
+      status = 'not-applicable';
+      toolOutput = 'سبب عدم الفحص: الهدف يعيد نفس الاستجابة لأي مسار غير موجود (catch-all)، لذلك تعداد المسارات بـ gobuster غير ذي معنى؛ فحوصات المسارات الداخلية تستخدم معايرة soft-404 بدلاً منه.';
+    }
     if (status === 'timeout') toolOutput = `سبب توقف الأداة: انتهت المهلة المحددة للتشغيل؛ استمر باقي الفحص.\n${toolOutput}`;
     else if (status === 'error') toolOutput = `سبب تعذر الأداة: ${redactScanSecrets(r.error || r.stderr || `exit code ${r.code}`).slice(0, 1000)}؛ استمر باقي الفحص.\n${toolOutput}`;
     const result = { id: def.id, name: def.bin, note: def.note, installed: true, status, command, category: 'website',
@@ -4119,6 +4291,7 @@ async function runToolSuite(targetUrl, onProgress, requestedProfile = 'full', se
 
 const __origScanImpl = baseScan;
 __scanImpl = async function (target, onProgress, profile = 'full') {
+  const scanStartedAt = Date.now();
   throwIfScanAborted();
   const out = await enrichAndRun(target, onProgress, profile);
   throwIfScanAborted();
@@ -4147,6 +4320,7 @@ __scanImpl = async function (target, onProgress, profile = 'full') {
   }));
   out.counts = out.findings.reduce((counts, finding) => (counts[finding.sev] = (counts[finding.sev] || 0) + 1, counts), {});
   out.engine = 'reasonix-live-probe v3.3 — HTTP/TLS, local tool integrations, and bounded heuristic probes';
+  out.elapsed = Date.now() - scanStartedAt; // whole pipeline, not only the built-in probes
   return out;
 };
 
@@ -4274,7 +4448,9 @@ export function normalizeAllowedTargets(values) {
 }
 
 function loadAllowedTargets() {
-  const configPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'config.json');
+  const configPath = process.env.REASONIX_CONFIG_PATH
+    ? path.resolve(process.env.REASONIX_CONFIG_PATH)
+    : path.join(path.dirname(fileURLToPath(import.meta.url)), 'config.json');
   try {
     const config = JSON.parse(fsSync.readFileSync(configPath, 'utf8'));
     if (!config || typeof config !== 'object' || Array.isArray(config))

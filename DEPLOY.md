@@ -14,14 +14,13 @@ Railway والبناء يتم على سيرفرات Railway.
 - حساب Railway (مربوط بنفس بريد GitHub يسهّل الربط).
 
 ## 2) رفع الكود إلى GitHub
-أنشئ مستودعًا جديدًا تحت الحساب `reasonix2007-a11y` باسم مثل `reasonix`،
-ثم اربط المستودع المحلي به ورفع الفرع `main`.
-
-> ملاحظة: الـ `origin` الحالي مربوط بمستودع آخر (`nashmi-ride-web`) — يجب تغييره.
+المستودع: `reasonix2007-a11y/Reasonix-ethical-hacker` (الفرع `main`). كل دفع (push) إلى
+`main` يعيد البناء والنشر تلقائياً إذا كانت خدمة Railway مربوطة بالمستودع.
 
 ## 3) إنشاء المشروع على Railway
-1. New Project → Deploy from GitHub repo → اختر مستودع `reasonix`.
+1. New Project → Deploy from GitHub repo → اختر مستودع `Reasonix-ethical-hacker`.
 2. Railway يقرأ `railway.json` ويبني عبر `Dockerfile` تلقائيًا.
+3. Settings → Networking → **Generate Domain** للحصول على رابط عام.
 
 ## 4) المتغيّرات (Variables / Secrets) — إلزامية
 في Railway: Service → Variables، أضف:
@@ -31,8 +30,11 @@ Railway والبناء يتم على سيرفرات Railway.
 | `REASONIX_DATA_KEY` | مفتاح عشوائي 64 hex (مولّد أدناه) | ✅ |
 | `REASONIX_TENANT_ID` | معرّف المؤسسة، مثل `your-org` | ✅ (الإنتاج) |
 | `REASONIX_ALLOWED_DOMAINS` | النطاقات المصرّح بفحصها، مثل `example.com,example.org` | ✅ (الإنتاج) |
-| `REASONIX_ZAP_API_KEY` | مفتاح عشوائي لتفعيل ZAP daemon | اختياري |
-| `REASONIX_START_MOBSF` | `true` لتشغيل خدمة MobSF داخل الحاوية (ثقيلة) | اختياري |
+| `AI_API_KEY` | مفتاح AI على مستوى الخادم (يُستخدم عند عدم إدخال المستخدم مفتاحه) | اختياري |
+| `REASONIX_ANTHROPIC_MODEL` / `REASONIX_GEMINI_MODEL` / `REASONIX_OPENAI_MODEL` | تغيير نموذج الوكيل الذكي (الافتراضي `claude-opus-5-5` / `gemini-flash-latest` / `gpt-4o-mini`) | اختياري |
+| `REASONIX_TOOL_TIMEOUT_SCALE` | مضاعف مهلة الأدوات (الافتراضي `1`؛ `0` يلغي الحد) | اختياري |
+| `REASONIX_SQLMAP_API_USERNAME` / `REASONIX_SQLMAP_API_PASSWORD` | بيانات دخول sqlmapapi؛ إن لم تُضبط تولّدها الحاوية تلقائياً عند كل تشغيل | اختياري |
+| `REASONIX_ZAP_API_KEY` | مفتاح عشوائي لتفعيل ZAP daemon (يستهلك ذاكرة كبيرة) | اختياري |
 | `REASONIX_TRUSTED_PROXY_IPS` | IP بروكسي Railway إن لزم تسجيل IP العميل | اختياري |
 | `PORT` | يضبطه Railway تلقائيًا — لا تضعه يدويًا | — |
 
@@ -43,19 +45,23 @@ Railway يحقن `PORT` تلقائيًا؛ السيرفر يستمع عليه و
 تثبيت `/app/data` حتى لا تُمسح البيانات عند إعادة النشر.
 
 ## 6) ملاحظات حول الحجم والبناء
-الحاوية تثبّت حزم كالي (`kali-tools-*`) + أدوات إضافية: metasploit، exploitdb
-(searchsploit)، nmap، nikto، sqlmap، wpscan، hydra، john، radare2، binwalk،
-tshark، nuclei، httpx، subfinder، katana، dnsx، naabu، gobuster، ffuf، amass،
-dalfox، trivy، grype، gitleaks، trufflehog، semgrep، checkov، OWASP ZAP وغيرها.
+الحاوية تثبّت قائمة منتقاة صراحةً من أدوات كالي سطر الأوامر (بدل حزم `kali-tools-*`
+الضخمة): metasploit، exploitdb (searchsploit)، nmap، nikto، sqlmap، wpscan، hydra، john،
+radare2، binwalk، tshark، OWASP ZAP وغيرها، إضافة إلى أدوات Go مبنية حديثاً (nuclei، httpx،
+subfinder، katana، dnsx، naabu، gobuster، ffuf، amass، dalfox...) وأدوات pipx وأدوات فحص
+الاعتماديات (trivy، grype، gitleaks، trufflehog، semgrep، checkov).
 
-الحجم كبير جدًا (عدة GB، ربما 6–10GB+). ملاحظات مهمة:
+الحجم كبير (عدة GB). ملاحظات مهمة:
 - كل تثبيت أداة **متسامح مع الفشل** (`|| echo FAILED`): فشل حزمة واحدة يُسجَّل في
   سجلّ البناء ولا يُجهض الصورة؛ الأداة المفقودة تبقى ظاهرة كـ"غير مثبتة" في الواجهة.
 - الأعطال الصلبة الوحيدة التي تُفشل البناء: طبقة apt الأساسية، تثبيت Node، `npm ci`،
   أو **تجاوز مهلة/سقف خطة Railway**. راقب سجلّ البناء في لوحة Railway.
-- الأدوات التي تحتاج خدمات (ZAP، sqlmap API، MobSF) تبدأ من `docker-entrypoint.sh`
-  وتزيد استهلاك الذاكرة؛ ZAP يبدأ فقط عند ضبط `REASONIX_ZAP_API_KEY`، وMobSF فقط عند
-  `REASONIX_START_MOBSF=true`.
+- `docker-entrypoint.sh` يشغّل sqlmapapi على `127.0.0.1:8775` ببيانات دخول Basic Auth
+  (يولّدها تلقائياً إن لم تُضبط)، ويشغّل ZAP فقط عند ضبط `REASONIX_ZAP_API_KEY`.
+- MobSF غير مضمّن في الصورة (حجمه يتجاوز حدود البناء)؛ شغّله كخدمة منفصلة واضبط
+  `MOBSF_URL` و `MOBSF_API_KEY` إن احتجته.
+- في الإنتاج تعمل الأدوات الخارجية فقط إذا كان الهدف يُحل إلى عناوين IP عامة، وكل أداة
+  لها مهلة قصوى (تتضاعف في النمط العميق) مع الاحتفاظ بالنتائج الجزئية.
 
 ## 6.1) ما لا يعمل على Railway (مقصود)
 - أدوات رسومية GUI: Burp، Vega، Maltego، Cutter، IDA.

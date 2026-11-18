@@ -19,7 +19,10 @@ const routes = {
 };
 
 const server = http.createServer((q, r) => {
-  let p = decodeURIComponent(q.url.split('?')[0]);
+  // Scanners send malformed escapes on purpose; never let one request crash the target.
+  let p;
+  try { p = decodeURIComponent(String(q.url || '/').split('?')[0]); }
+  catch { r.writeHead(400, { 'Content-Type': 'text/plain' }); r.end('Bad request'); return; }
   if (p.length > 1 && p.endsWith('/')) {
     const alt = p.slice(0, -1);
     if (routes[alt]) p = alt;

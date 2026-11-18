@@ -9,13 +9,25 @@ set -euo pipefail
 
 log() { printf '[entrypoint] %s\n' "$1"; }
 
-# --- sqlmap REST API (port 8775) ---
-if command -v sqlmapapi >/dev/null 2>&1; then
-    log "starting sqlmap API on 127.0.0.1:8775"
-    sqlmapapi -s -H 127.0.0.1 -p 8775 >/tmp/sqlmapapi.log 2>&1 &
-elif [ -x /opt/pipx/venvs/sqlmap/bin/sqlmapapi ]; then
-    log "starting sqlmap API (pipx) on 127.0.0.1:8775"
-    /opt/pipx/venvs/sqlmap/bin/sqlmapapi -s -H 127.0.0.1 -p 8775 >/tmp/sqlmapapi.log 2>&1 &
+# --- sqlmap REST API (port 8775, loopback only, HTTP Basic Auth) ---
+# Current sqlmapapi refuses to start a server without --username/--password. When the
+# operator has not configured them, generate per-boot credentials and export them so
+# the Node server (exec'd below) authenticates with the same values. They never leave
+# the container.
+SQLMAPAPI_CMD=""
+if command -v sqlmapapi >/dev/null 2>&1; then SQLMAPAPI_CMD="sqlmapapi";
+elif [ -x /opt/pipx/venvs/sqlmap/bin/sqlmapapi ]; then SQLMAPAPI_CMD="/opt/pipx/venvs/sqlmap/bin/sqlmapapi"; fi
+if [ -n "$SQLMAPAPI_CMD" ]; then
+    if [ -z "${REASONIX_SQLMAP_API_USERNAME:-}" ] || [ -z "${REASONIX_SQLMAP_API_PASSWORD:-}" ]; then
+        REASONIX_SQLMAP_API_USERNAME="reasonix"
+        REASONIX_SQLMAP_API_PASSWORD="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        export REASONIX_SQLMAP_API_USERNAME REASONIX_SQLMAP_API_PASSWORD
+        log "generated per-boot sqlmap API credentials"
+    fi
+    log "starting sqlmap API on 127.0.0.1:8775 via $SQLMAPAPI_CMD (basic auth)"
+    "$SQLMAPAPI_CMD" -s -H 127.0.0.1 -p 8775 \
+        --username "$REASONIX_SQLMAP_API_USERNAME" --password "$REASONIX_SQLMAP_API_PASSWORD" \
+        >/tmp/sqlmapapi.log 2>&1 &
 else
     log "sqlmap API not found — skipping"
 fi

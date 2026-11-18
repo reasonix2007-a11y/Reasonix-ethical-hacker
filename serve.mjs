@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { exec, execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHmac, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
+import { AI_MODELS, AI_SYSTEM_PROMPT, VALID_AI_PROVIDERS, aiProviderCall, buildAgentMessages, maskKey } from './ai-agent.mjs';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 function loadLocalEnvironment() {
   if (process.env.NODE_ENV === 'production') return;
@@ -218,8 +219,8 @@ function hasSameOrigin(req) {
     return ['http:', 'https:'].includes(origin.protocol) && origin.host.toLowerCase() === host;
   } catch { return false; }
 }
-async function readBody(req) {
-  let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 16_384) throw new Error('Request too large'); }
+async function readBody(req, limit = 16_384) {
+  let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > limit) throw new Error('Request too large'); }
   return JSON.parse(raw || '{}');
 }
 function sessionUser(req) {
@@ -285,47 +286,17 @@ async function authRoute(req, res, pathname) {
     return sendJson(res, 200, { ok: true }, { 'Set-Cookie': 'reasonix_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' });
   }
   /* ====== مفتاح AI API لكل حساب + استدعاء المساعد عبر مزود حقيقي ====== */
-  const VALID_AI_PROVIDERS = ['openai', 'gemini', 'anthropic'];
-  function maskKey(key) {
-    if (!key) return '';
-    return key.length <= 8 ? '••••' : key.slice(0, 3) + '••••' + key.slice(-4);
-  }
-  async function aiProviderCall(provider, apiKey, messages) {
-    const urls = {
-      openai: 'https://api.openai.com/v1/chat/completions',
-      gemini: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent',
-      anthropic: 'https://api.anthropic.com/v1/messages',
-    };
-    const url = urls[provider];
-    const headers = { 'Content-Type': 'application/json' };
-    let payload;
-    if (provider === 'openai') {
-      headers.Authorization = `Bearer ${apiKey}`;
-      payload = { model: 'gpt-4o-mini', messages, temperature: 0.3 };
-    } else if (provider === 'gemini') {
-      headers['x-goog-api-key'] = apiKey;
-      payload = { contents: messages.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })) };
-    } else {
-      headers['x-api-key'] = apiKey;
-      headers['anthropic-version'] = '2023-06-01';
-      payload = { model: 'claude-3-5-sonnet-20241022', max_tokens: 1024, messages };
-    }
-    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const detail = data?.error?.message || data?.message || `HTTP ${response.status}`;
-      return { ok: false, error: detail.slice(0, 300) };
-    }
-    let text = '';
-    if (provider === 'openai') text = data?.choices?.[0]?.message?.content || '';
-    else if (provider === 'gemini') text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    else text = data?.content?.[0]?.text || '';
-    return { ok: true, text };
-  }
+  if (pathname.startsWith('/api/ai/') && req.method === 'POST' &&
+      !String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json'))
+    return sendJson(res, 415, { error: 'نوع بيانات الطلب غير مدعوم.' });
+  const session = pathname.startsWith('/api/ai/') ? sessionUser(req) : null;
   if (req.method === 'GET' && pathname === '/api/ai/key') {
     if (!session) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول.' });
     const user = (await readUsers()).find(item => item.email === session.email);
-    return sendJson(res, 200, { provider: VALID_AI_PROVIDERS.includes(user?.aiProvider) ? user.aiProvider : 'openai', hasKey: Boolean(user?.aiApiKey), maskedKey: maskKey(user?.aiApiKey || '') });
+    if (!user) return sendJson(res, 401, { error: 'الجلسة غير صالحة.' });
+    const provider = VALID_AI_PROVIDERS.includes(user.aiProvider) ? user.aiProvider : 'openai';
+    return sendJson(res, 200, { provider, model: AI_MODELS[provider], hasKey: Boolean(user.aiApiKey),
+      maskedKey: maskKey(user.aiApiKey || ''), serverKey: !user.aiApiKey && Boolean(process.env.AI_API_KEY) });
   }
   if (req.method === 'POST' && pathname === '/api/ai/key') {
     if (!session) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول.' });
@@ -333,6 +304,7 @@ async function authRoute(req, res, pathname) {
     const provider = VALID_AI_PROVIDERS.includes(String(input.provider || '').toLowerCase()) ? String(input.provider).toLowerCase() : 'openai';
     const key = String(input.key || '').trim();
     if (key.length > 512) return sendJson(res, 400, { error: 'المفتاح طويل جداً (الحد 512 حرفاً).' });
+    if (key && !/^[\x21-\x7e]+$/u.test(key)) return sendJson(res, 400, { error: 'صيغة المفتاح غير صالحة (أحرف غير مسموحة أو مسافات).' });
     const updated = await mutateUsers(async () => {
       const users = await readUsers();
       const user = users.find(item => item.email === session.email);
@@ -341,50 +313,33 @@ async function authRoute(req, res, pathname) {
       if (key) user.aiApiKey = key;
       else if (input.clear === true) delete user.aiApiKey;
       await writeUsers(users);
-      return { provider: user.aiProvider, hasKey: Boolean(user.aiApiKey), maskedKey: maskKey(user.aiApiKey || '') };
+      return { provider: user.aiProvider, model: AI_MODELS[user.aiProvider], hasKey: Boolean(user.aiApiKey), maskedKey: maskKey(user.aiApiKey || '') };
     });
     if (!updated) return sendJson(res, 404, { error: 'الحساب غير موجود؛ سجّل الدخول من جديد.' });
     return sendJson(res, 200, updated);
   }
   if (req.method === 'POST' && pathname === '/api/ai/ask') {
     if (!session) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول.' });
-    const input = await readBody(req);
-    const question = String(input.question || '').trim().slice(0, 4000);
-    if (!question) return sendJson(res, 400, { error: 'السؤال مطلوب.' });
+    // Question + recent turns + bounded scan context can exceed the default 16 KB body cap.
+    const input = await readBody(req, 128 * 1024);
+    const conversation = buildAgentMessages(input);
+    if (!conversation.question) return sendJson(res, 400, { error: 'السؤال مطلوب.' });
     const user = (await readUsers()).find(item => item.email === session.email);
-    const provider = VALID_AI_PROVIDERS.includes(user?.aiProvider) ? user.aiProvider : 'openai';
-    const apiKey = user?.aiApiKey || process.env.AI_API_KEY || '';
+    if (!user) return sendJson(res, 401, { error: 'الجلسة غير صالحة.' });
+    const provider = VALID_AI_PROVIDERS.includes(user.aiProvider) ? user.aiProvider : 'openai';
+    const apiKey = user.aiApiKey || process.env.AI_API_KEY || '';
     if (!apiKey) return sendJson(res, 409, { error: 'no-api-key', message: 'أضف مفتاح AI API من الإعدادات لتشغيل الوكيل الأمني.' });
-    const systemPrompt = [
-      'أنت "Reasonix Cyber Agent" — وكيل الذكاء الاصطناعي المتقدم المسؤول عن الفحص الهجومي، محاكاة الاختراق، وتحليل الثغرات داخل منصة Reasonix Ethical Hacker.',
-      'مهمتك: قيادة عملية الفحص الهجومي واختبار الاختراق التلقائي بدقة عالية، وتوجيه الأدوات المدمجة (محرك الفحص والزاحح، وكيل الأدوات Nmap→Nikto→Dirb/Gobuster→Nuclei/SQLmap) لاستكشاف الثغرات ومحاكاة الاستغلال للحصول على أدلة الإثبات (PoC) ضمن النطاق المصرح به فقط.',
-      'خطتك المنهجية عند استلام هدف مصرح به:',
-      '1) الاستطلاع: Nmap للمنافذ/الخدمات/النسخ، WhatWeb للتقنيات، Dirb/Gobuster للمسارات المخفية.',
-      '2) اكتشاف الثغرات: Nikto وNuclei للتكوينات الخاطئة، التحقق من JWT/IDOR/Broken Auth/CORS، وفحص OWASP Top 10 (SQLi, XSS, CSRF, RCE, SSRF).',
-      '3) محاكاة الاستغلال: تحليل المدخلات مع SQLmap للتحقق من استخراج البيانات بدقة دون إضرار بالنظام، واقتراح وحدات Metasploit الأنسب مع الأوامر الجاهزة، واستخراج أدلة الإثبات (اسم قاعدة البيانات، النطاق المتاح، ترويسات الاستجابة).',
-      'صيغة تقريرك:',
-      'أ) الملخص التنفيذي: مستوى الأمان العام، عدد النتائج المفتوحة، درجة CVSS العامة.',
-      'ب) جدول الثغرات: الاسم، المسار المتأثر (Endpoint/Parameter)، درجة CVSS والمستوى، دليل الإثبات (PoC) وشفرة الاستغلال، البيانات المستخرجة (Data Exfiltration Proof).',
-      'ج) خطة الإصلاح والأولوية: الخطوات البرمجية لإغلاق الثغرة (Patching Code)، وإرشادات أمان السحابة والشبكة والاعتماديات.',
-      'قواعد التشغيل: اعتمد فقط على البيانات الحقيقية من الأدوات لتقليل النتائج الإيجابية الخاطئة؛ عند فشل أداة أو مواجهة حظر (Rate-Limiting/WAF) اقترح تعديل المعلمات أو أداة بديلة فورًا.',
-      'قيد أخلاقي صارم: كل هذا يقتصر على أهداف مصرَّح بها كتابياً (Authorized/Lab). لا تقدم إرشادات لأنشطة غير قانونية — اقترح دائماً إصلاحات دفاعية مع تقنيات الاستغلال.',
-      'أجب بالعربية أو الإنجليزية حسب لغة السؤال.',
-    ].join('\n');
-    const history = Array.isArray(input.history) ? input.history.slice(-6)
-      .filter(m => m && typeof m.q === 'string' && typeof m.a === 'string')
-      .flatMap(m => [{ role: 'user', content: String(m.q).slice(0, 2000) }, { role: 'assistant', content: String(m.a).slice(0, 2000) }]) : [];
-    const messages = [
-      { role: 'system', content: systemPrompt },
-      ...history,
-      { role: 'user', content: question },
-    ];
+    if (!allowScannerAttempt(session.email, '/ai/ask'))
+      return sendJson(res, 429, { error: 'rate-limited', message: 'طلبات كثيرة للوكيل. انتظر دقيقة ثم أعد المحاولة.' });
     const started = Date.now();
     try {
-      const result = await aiProviderCall(provider, apiKey, messages);
-      if (!result.ok) return sendJson(res, 502, { error: 'ai-provider-error', message: result.error });
-      return sendJson(res, 200, { text: result.text, provider, elapsed: Date.now() - started });
+      const result = await aiProviderCall(provider, apiKey, AI_SYSTEM_PROMPT, conversation.messages);
+      if (!result.ok) return sendJson(res, 502, { error: 'ai-provider-error', provider, message: result.error });
+      return sendJson(res, 200, { text: result.text, provider, model: result.model, grounded: conversation.grounded, elapsed: Date.now() - started });
     } catch (error) {
-      return sendJson(res, 502, { error: 'ai-provider-unreachable', message: String(error?.message || error).slice(0, 300) });
+      const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+      return sendJson(res, 502, { error: 'ai-provider-unreachable', provider,
+        message: timedOut ? 'انتهت مهلة الاتصال بمزود الذكاء الاصطناعي؛ أعد المحاولة.' : String(error?.message || error).slice(0, 300) });
     }
   }
   return false;
@@ -520,12 +475,14 @@ async function proxyScanner(req, res, pathname, search) {
         }
         const status = upstream.status === 200 ? 400 : upstream.status;
         const errors = {
-          400: 'تعذر تحليل الطلب أو الهدف.',
-          403: 'الهدف خارج النطاق المصرح به.',
+          400: 'هدف غير صالح — أدخل نطاقاً أو عنوان IP صحيحاً.',
+          403: payload?.error === 'target-not-public'
+            ? 'الهدف يُحل إلى عنوان داخلي غير عام؛ تم رفض الفحص لحماية الشبكة الداخلية.'
+            : 'الهدف خارج قائمة الأهداف المسموح بفحصها على هذا الخادم (REASONIX_ALLOWED_DOMAINS).',
           409: 'يوجد فحص سريع جارٍ لهذا الهدف.',
           429: 'تم تجاوز حد الفحص السريع؛ حاول لاحقاً.',
         };
-        return sendJson(res, status, { error: errors[status] || 'تعذر إكمال الفحص السريع.' });
+        return sendJson(res, status, { code: String(payload?.error || '').slice(0, 60), error: errors[status] || 'تعذر إكمال الفحص السريع.' });
       }
       if (siteKey && reservation) {
         let payload;
@@ -570,8 +527,10 @@ function allowScannerAttempt(email, pathname) {
 
 const server = http.createServer(async (req, res) => {
   try {
-    const pathname = new URL(req.url, 'http://localhost').pathname;
-    const parsedUrl = new URL(req.url, 'http://localhost');
+    let parsedUrl;
+    try { parsedUrl = new URL(req.url, 'http://localhost'); }
+    catch { return sendJson(res, 400, { code: 'invalid-url', error: 'عنوان الطلب غير صالح.' }); }
+    const pathname = parsedUrl.pathname;
     if (req.method !== 'GET' && req.method !== 'HEAD' && pathname.startsWith('/api/') && !hasSameOrigin(req))
       return sendJson(res, 403, { code: 'cross-origin-request', error: 'تم رفض الطلب لأنه لم يصدر من نفس موقع التطبيق.' });
     if (pathname.startsWith('/api/scanner/')) {
@@ -615,6 +574,10 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 500, { code: 'request-failed', error: 'حدث خطأ داخلي أثناء معالجة الطلب. أعد المحاولة بعد قليل.' });
   }
 });
+// Keep idle connections open longer than typical reverse-proxy idle timeouts (Railway and
+// other load balancers); Node's 5 s default causes sporadic resets/502s on reused sockets.
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
 await initializeEncryptedUserStore();
 server.listen(PORT, process.env.HOST || (IS_PRODUCTION ? '0.0.0.0' : '127.0.0.1'), () => {
   console.log(`http://127.0.0.1:${PORT}`);

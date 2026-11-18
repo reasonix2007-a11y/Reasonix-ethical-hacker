@@ -35,7 +35,17 @@ The application UI checks actual executable/API availability at runtime; it does
 
 `serve.mjs` is the browser-facing server and proxies authorized requests to the loopback-only `scan-server.mjs`, which owns the scan pipeline. The scanner runs its built-in probes, same-origin crawler, selected local tools, then the optional heuristic and SQLmap/ZAP stages. A failure in an individual crawler resource or optional tool is reported in coverage and does not discard results from completed stages; cancellation still stops the scan.
 
-SQLmap and ZAP are separate local services and are not launched by the app. Configure their loopback/approved WSL API URLs and required credentials, then confirm availability in the tool inventory before opting them into a Deep scan. SQLmap tasks are stopped/deleted on failure or cancellation and deleted after successful runs. ZAP reports per-seed failures and continues with remaining same-origin seeds; its integration runs spidering and passive analysis only. A service health check cannot guarantee that every later task will succeed.
+SQLmap and ZAP are separate local services and are not launched by the Node application. In the Docker image, `docker-entrypoint.sh` starts `sqlmapapi` on `127.0.0.1:8775` with HTTP Basic Auth (current sqlmapapi refuses to run without credentials; random per-boot credentials are generated and exported when `REASONIX_SQLMAP_API_USERNAME`/`REASONIX_SQLMAP_API_PASSWORD` are not set) and starts ZAP on `127.0.0.1:8090` only when `REASONIX_ZAP_API_KEY` is set. Outside the container, configure their loopback/approved WSL API URLs and required credentials, then confirm availability in the tool inventory before opting them into a Deep scan. SQLmap tasks are stopped/deleted on failure or cancellation and deleted after successful runs. ZAP reports per-seed failures and continues with remaining same-origin seeds; its integration runs spidering and passive analysis only. A service health check cannot guarantee that every later task will succeed.
+
+## External tools in production
+
+External CLI tools (Nmap, Nikto, Nuclei, WhatWeb, Gobuster, ffuf, sqlmap, …) open their own network connections and therefore bypass the in-process DNS guard that blocks private addresses. In production they run only after the target resolves exclusively to public addresses; otherwise every external tool is reported as skipped with the reason, and only the in-process probes and crawler run. The anonymous Quick scan applies the same check and is refused for non-public targets.
+
+Each tool has a runtime cap (doubled for the Deep profile; scale with `REASONIX_TOOL_TIMEOUT_SCALE`, `0` disables the cap). A tool that reaches its cap is reported as `timeout`, and any output it produced (for example partial Nuclei JSONL or Nmap XML) is still parsed. Nmap uses the target-focused `default and safe` NSE scripts and excludes the `broadcast` and `external` categories, so no LAN discovery traffic is sent and the target is not submitted to third-party lookup services.
+
+## AI security agent
+
+The agent uses the signed-in user's own provider key (stored inside the AES-256-GCM encrypted account store and returned to the browser only in masked form), or `AI_API_KEY` when set by the operator. Each request sends the user's question, the last completed conversation turns, and a bounded plain-text summary of the current scan (target, counts, tool statuses, finding titles, CWE/CVSS, endpoints, and evidence excerpts) to the selected provider. Scan data is wrapped as data and the agent is instructed to ignore instructions inside it and not to invent results. When the provider fails or refuses, the UI shows the reason and falls back to the local knowledge-based assistant. Only send scan data to a provider your organization has approved.
 
 ## Local source and secret analysis
 
@@ -44,6 +54,8 @@ Uploaded source artifacts are analyzed locally with bounded built-in patterns in
 ## Local vulnerable demo
 
 `vulnerable-site.mjs` binds only to `127.0.0.1`. Its admin, environment, API, and backup training routes return 404 unless `REASONIX_ENABLE_VULNERABLE_DEMO=true` is explicitly set. Even when enabled, all displayed credentials and records are synthetic. Never enable this training mode on a shared or production host.
+
+`demo-vuln-target.mjs` is a second loopback-only training target (`127.0.0.1:9999`) with synthetic data: exposed files, permissive CORS, insecure cookies, error disclosure, and a simulated Boolean-based SQL injection on `/product?id=` that sqlmap can confirm without any real database. Both targets tolerate malformed scanner requests instead of crashing. Neither is copied into the Docker image.
 
 ## Report interpretation
 

@@ -270,11 +270,11 @@ tailwind.config = {
 <div class="scanbeam"></div>
 
 <!-- ===================== بوابة الحساب ===================== -->
-<!-- خطة الاستغلال اليدوي -->
+<!-- خطة التحقق اليدوي -->
 <div id="ep-plan-modal" class="hidden fixed inset-0 z-[130] bg-black/80 backdrop-blur-sm p-4 overflow-y-auto" role="dialog" aria-modal="true">
   <div class="glass-strong w-full max-w-3xl mx-auto my-8 rounded-2xl border border-amber-400/30 p-6 space-y-4">
     <div class="flex flex-wrap items-center gap-3">
-      <h2 class="text-lg font-bold text-amber-200" data-i18n="exploit_title">⚔️ خطة الاستغلال اليدوي</h2>
+      <h2 class="text-lg font-bold text-amber-200" data-i18n="exploit_title">🧪 خطة التحقق اليدوي</h2>
       <span id="ep-plan-target" class="font-mono2 text-xs text-neon-cyan"></span>
       <span id="ep-plan-count" class="text-xs text-slate-400 ms-auto"></span>
       <button type="button" class="btn-ghost text-sm px-3 py-1.5 rounded-lg" data-action="close-exploit-plan">✕</button>
@@ -627,8 +627,8 @@ tailwind.config = {
                 <h3 id="agent-run-title" class="font-bold text-cyan-200" data-i18n="agent_title">🤖 الوكيل الأمني (AI Agent)</h3>
                 <span class="rounded-full border border-cyan-400/30 bg-cyan-400/10 px-2.5 py-1 text-[10px] font-bold text-cyan-200" data-i18n="agent_key_badge">يعمل فقط بمفتاح AI API</span>
               </div>
-              <p class="mt-2 text-xs leading-6 text-slate-300" data-i18n="agent_desc">الوكيل يفحص الهدف بدقة (استطلاع + اكتشاف ثغرات) ثم ينفّذ الاستغلال وجلب البيانات كأدلة إثبات. الفحص العادي بدون استغلال متاح للجميع؛ لتفعيل الاستغلال أضف مفتاح AI API من الإعدادات. اكتب رابط الهدف في خانة الهدف أعلاه لنتائج أدق.</p>
-              <button type="button" class="mt-3 inline-flex items-center gap-2 rounded-lg border border-cyan-400/40 bg-cyan-400/10 px-3 py-1.5 text-xs font-bold text-cyan-200 hover:bg-cyan-400/20 transition" data-action="start-ai-agent" data-i18n="agent_btn">🚀 تشغيل الوكيل — فحص + استغلال وجلب بيانات</button>
+              <p class="mt-2 text-xs leading-6 text-slate-300" data-i18n="agent_desc">الوكيل يشغّل فحصاً حقيقياً للهدف بأدوات المنصة (استطلاع + اكتشاف ثغرات)، ثم يحلل الأدلة الفعلية بالذكاء الاصطناعي ويكتب تقريراً احترافياً: ملخص تنفيذي، جدول ثغرات، خطة إصلاح، وأوامر تحقق آمنة. لا ينفّذ استغلالاً ولا يستخرج بيانات، ولا يذكر نتائج لم يجدها الفحص. يتطلب مفتاح AI API من الإعدادات؛ اكتب رابط الهدف في خانة الهدف أعلاه.</p>
+              <button type="button" class="mt-3 inline-flex items-center gap-2 rounded-lg border border-cyan-400/40 bg-cyan-400/10 px-3 py-1.5 text-xs font-bold text-cyan-200 hover:bg-cyan-400/20 transition" data-action="start-ai-agent" data-i18n="agent_btn">🚀 تشغيل الوكيل — فحص حقيقي + تحليل بالذكاء الاصطناعي</button>
             </section>
           </div>
         </div>
@@ -932,7 +932,7 @@ function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a
 function validTarget(s){return /^(https?:\/\/)?([\w-]+\.)+[a-z]{2,}(:\d+)?(\/.*)?$/i.test(s)||/^(https?:\/\/)?\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/.*)?$/.test(s)||/^(https?:\/\/)?\[[0-9a-f:]+\](:\d+)?(\/.*)?$/i.test(s)||/^(https?:\/\/)?localhost(:\d+)?(\/.*)?$/i.test(s)}
 function hostOf(s){return s.replace(/^https?:\/\//,'').split(/[\/:]/)[0]||'target'}
 
-/* ================= Ø¥Ø¯Ø§Ø±Ø© Ø§Ù„Ø­Ø³Ø§Ø¨ ================= */
+/* ================= إدارة الحساب ================= */
 let activeUser=null,browserDataKey=null,browserDataSalt=null,localSaveQueue=Promise.resolve(),sessionConsent=null,consentResolver=null,consentPromise=null;
 const LOCAL_DATA_ALGORITHM='AES-256-GCM/PBKDF2-SHA256',LOCAL_KDF_ITERATIONS=310000;
 const bytesToBase64=bytes=>{let binary='';for(const byte of bytes)binary+=String.fromCharCode(byte);return btoa(binary)};
@@ -1271,32 +1271,40 @@ Object.assign(I18N.en,{
 Object.assign(I18N.ar,{
   agent_title:'🤖 الوكيل الأمني (AI Agent)',
   agent_key_badge:'يعمل فقط بمفتاح AI API',
-  agent_desc:'الوكيل يفحص الهدف بدقة (استطلاع + اكتشاف ثغرات) ثم ينفّذ الاستغلال وجلب البيانات كأدلة إثبات. الفحص العادي بدون استغلال متاح للجميع؛ لتفعيل الاستغلال أضف مفتاح AI API من الإعدادات. اكتب رابط الهدف في خانة الهدف أعلاه لنتائج أدق.',
-  agent_btn:'🚀 تشغيل الوكيل — فحص + استغلال وجلب بيانات',
+  agent_desc:'الوكيل يشغّل فحصاً حقيقياً للهدف بأدوات المنصة (استطلاع + اكتشاف ثغرات)، ثم يحلل الأدلة الفعلية بالذكاء الاصطناعي ويكتب تقريراً احترافياً: ملخص تنفيذي، جدول ثغرات، خطة إصلاح، وأوامر تحقق آمنة. لا ينفّذ استغلالاً ولا يستخرج بيانات، ولا يذكر نتائج لم يجدها الفحص. يتطلب مفتاح AI API من الإعدادات؛ اكتب رابط الهدف في خانة الهدف أعلاه.',
+  agent_btn:'🚀 تشغيل الوكيل — فحص حقيقي + تحليل بالذكاء الاصطناعي',
   agent_no_key:'أضف مفتاح AI API من الإعدادات أولاً لتشغيل الوكيل — الفحص العادي يعمل بدون مفتاح.',
   agent_no_target:'أدخل رابط الهدف في خانة الفحص أولاً — رابط صحيح يعطي فحصاً أدق.',
   agent_prompt_header:'【تشغيل الوكيل على هدف مصرَّح به】\nالهدف:',
-  agent_prompt_body:'ابدأ الخطة المنهجية كاملة: 1) استطلاع (Nmap/WhatWeb/Dirb-Gobuster) 2) اكتشاف الثغرات (Nikto/Nuclei/OWASP Top 10) 3) محاكاة الاستغلال وجلب البيانات كأدلة إثبات (PoC). قدّم النتيجة بصيغة التقرير: الملخص التنفيذي، جدول الثغرات مع CVSS ودليل الإثبات، وخطة الإصلاح. اكتب كل الأوامر الجاهزة للنسخ.',
-  exploit_title:'⚔️ خطة الاستغلال اليدوي',
+  agent_prompt_body:'حلّل نتائج الفحص الحقيقية المرفقة لهذا الهدف وقدّم تقريراً احترافياً: 1) الملخص التنفيذي ومستوى الأمان العام 2) جدول الثغرات (الاسم، المسار/المعامل، CWE، CVSS، الدليل من النتائج، ومدى الثقة) 3) خطة إصلاح مرتبة بالأولوية مع شيفرة الإصلاح 4) أوامر تحقق آمنة جاهزة للنسخ لإعادة الاختبار. لا تذكر أي نتيجة غير موجودة في البيانات المرفقة.',
+  agent_scanning_first:'الوكيل يشغّل فحصاً حقيقياً للهدف أولاً، ثم يحلل نتائجه بالذكاء الاصطناعي…',
+  agent_scan_needed:'لم يكتمل الفحص، لذلك لم يبدأ التحليل. أكمل فحص الهدف ثم شغّل الوكيل مجدداً.',
+  ai_provider_failed:'تعذر الحصول على رد من مزود الذكاء الاصطناعي ({reason}). هذا رد المساعد المحلي:',
+  ai_session_expired:'انتهت الجلسة؛ سجّل الدخول من جديد لاستخدام الوكيل. هذا رد المساعد المحلي:',
+  exploit_title:'🧪 خطة التحقق اليدوي',
   exploit_copy:'نسخ',
-  exploit_note:'هذه أوامر مقترحة جاهزة للنسخ — لا شيء يُنفَّذ تلقائياً. شغّلها بنفسك فقط على هدف تملكه أو لديك تفويض خطي صريح، وسجّل الدليل ثم أعد الفحص للتحقق.',
-  exploit_none:'لا توجد نتائج مفتوحة. شغّل فحصاً أولاً ثم عد لتوليد خطة الاستغلال.',
-  exploit_single_title:'أمر استغلال/تحقق مقترح'
+  exploit_note:'أوامر تحقق مقترحة وغير مدمّرة (bash / Kali) جاهزة للنسخ — لا شيء يُنفَّذ تلقائياً ولا تُستخرج أي بيانات. شغّلها بنفسك فقط على هدف تملكه أو لديك تفويض خطي صريح، ثم أعد الفحص للتأكد من الإصلاح.',
+  exploit_none:'لا توجد نتائج مفتوحة. شغّل فحصاً أولاً ثم عد لتوليد خطة التحقق.',
+  exploit_single_title:'أمر تحقق مقترح'
 });
 Object.assign(I18N.en,{
   agent_title:'🤖 Security Agent (AI Agent)',
   agent_key_badge:'Requires AI API Key',
-  agent_desc:'The agent scans the target accurately (recon + vulnerability discovery), then performs exploitation and data retrieval as proof-of-concept. Regular scanning without exploitation is available to everyone; enable exploitation by adding an AI API key in Settings. Enter the target URL in the target field above for more accurate results.',
-  agent_btn:'🚀 Run Agent — Scan + Exploit & Data Retrieval',
+  agent_desc:'The agent runs a real scan of the target with the platform tools (recon + vulnerability discovery), then uses AI to analyze the actual evidence and write a professional report: executive summary, vulnerability table, remediation plan and safe verification commands. It does not exploit or extract data, and never reports results the scan did not find. Requires an AI API key in Settings; enter the target URL in the target field above.',
+  agent_btn:'🚀 Run Agent — Real scan + AI analysis',
   agent_no_key:'Add an AI API key in Settings first to run the agent — regular scanning works without a key.',
   agent_no_target:'Enter the target URL in the scan field first — a valid URL gives more accurate results.',
   agent_prompt_header:'【Agent run against an authorized target】\nTarget:',
-  agent_prompt_body:'Start the full methodology: 1) Recon (Nmap/WhatWeb/Dirb-Gobuster) 2) Vulnerability discovery (Nikto/Nuclei/OWASP Top 10) 3) Exploitation simulation and data retrieval as PoC. Present the result in report format: Executive Summary, Vulnerabilities table with CVSS and proof, and Remediation plan. Include all copy-ready commands.',
-  exploit_title:'⚔️ Manual Exploitation Plan',
+  agent_prompt_body:'Analyze the attached real scan results for this target and deliver a professional report: 1) Executive summary and overall security posture 2) Vulnerability table (name, endpoint/parameter, CWE, CVSS, evidence from the results, confidence) 3) Prioritized remediation plan with fix code 4) Copy-ready safe verification commands for retesting. Do not mention any result that is not in the attached data.',
+  agent_scanning_first:'The agent is running a real scan of the target first, then it will analyze the results with AI…',
+  agent_scan_needed:'The scan did not complete, so the analysis did not start. Finish scanning the target, then run the agent again.',
+  ai_provider_failed:'Could not get a reply from the AI provider ({reason}). Here is the local assistant reply:',
+  ai_session_expired:'Your session expired; sign in again to use the agent. Here is the local assistant reply:',
+  exploit_title:'🧪 Manual Verification Plan',
   exploit_copy:'Copy',
-  exploit_note:'These are copy-ready suggested commands — nothing is executed automatically. Run them yourself only against a target you own or have explicit written authorization for, then log the evidence and rescan to verify.',
-  exploit_none:'No open findings. Run a scan first, then come back to generate the exploitation plan.',
-  exploit_single_title:'Suggested exploit / verification command'
+  exploit_note:'Copy-ready, non-destructive verification commands (bash / Kali) — nothing runs automatically and no data is extracted. Run them yourself only against a target you own or have explicit written authorization for, then rescan to confirm the fix.',
+  exploit_none:'No open findings. Run a scan first, then come back to generate the verification plan.',
+  exploit_single_title:'Suggested verification command'
 });
 I18N.ar.auth_network_error='تعذر الاتصال بخادم الحسابات. تحقق من الاتصال ثم أعد المحاولة.';
 Object.assign(I18N.ar,{
@@ -1529,7 +1537,8 @@ function renderChatTranscript(){
     const q=String(item.q||'');
     const topic=detectTopic(q);state.aiHistory.push({q,topic:topic?.name||''});state.aiHistory=state.aiHistory.slice(-8);
     bubble(esc(q).replace(/\n/g,'<br>'),true);
-    bubble(aiReply(q),false);
+    // Keep the real AI answer when one was received; otherwise rebuild the local reply.
+    bubble(item.a?renderAgentMarkdown(item.a):aiReply(q),false);
   }
 }
 function applyLang(){
@@ -2149,7 +2158,13 @@ async function runRealScan(target,onLine,profile='full',activeTestsConfirmed=fal
         setScanEta('scan_eta_run',`${names} · ${clock}`);
       },1000);
       while(true){
-        const response=await fetch(SCAN_SERVER+'/scan/status?id='+encodeURIComponent(started.scanId)+'&after='+sequence,{signal:c.signal});
+        // A long scan keeps running on the server; ride out brief network drops instead of
+        // reporting the whole scan as failed (up to 6 consecutive retries, ~20 s).
+        let response;
+        for(let attempt=0;;attempt++){
+          try{response=await fetch(SCAN_SERVER+'/scan/status?id='+encodeURIComponent(started.scanId)+'&after='+sequence,{signal:c.signal});break}
+          catch(error){if(error.name==='AbortError'||attempt>=5)throw error;await new Promise(resolve=>setTimeout(resolve,1000*(attempt+1)))}
+        }
         const job=await response.json();
         if(response.status===401){await logout();throw new Error('يرجى تسجيل الدخول.')}
         if(!response.ok||job.error)throw new Error(job.error||'تعذر قراءة حالة الفحص');
@@ -2319,7 +2334,8 @@ async function runQuickScan(){
   let timeout,ticker;
   try{
     quickLine('[*] '+t('quick_running'),'info');
-    const controller=new AbortController();timeout=setTimeout(()=>controller.abort(),300000);
+    // Server caps: Nmap 180 s + sqlmap 120 s; leave headroom for the proxy round trip.
+    const controller=new AbortController();timeout=setTimeout(()=>controller.abort(),330000);
     const startedAt=Date.now();
     quickLine('[*] '+t('quick_running')+' 00:00','dim');
     ticker=setInterval(()=>{
@@ -2498,7 +2514,7 @@ function renderFindings(){
       </div>
       <div class="flex gap-2">
         <button class="btn-primary text-xs font-bold px-4 py-2 rounded-lg" data-action="open-finding" data-finding-id="${f.id}">${t('fm_loc')} + ${t('fm_code')} →</button>
-        <button class="btn-ghost text-xs font-bold px-4 py-2 rounded-lg border-amber-400/40 text-amber-200" data-action="open-finding" data-finding-id="${f.id}" data-then-exploit="true">⚔️ ${t('exploit_single_title')}</button>
+        <button class="btn-ghost text-xs font-bold px-4 py-2 rounded-lg border-amber-400/40 text-amber-200" data-action="open-finding" data-finding-id="${f.id}" data-then-exploit="true">🧪 ${t('exploit_single_title')}</button>
         <button class="btn-ghost text-xs font-bold px-4 py-2 rounded-lg" data-action="toggle-fixed" data-finding-id="${f.id}">${f.isFixed?t('fm_unmark'):t('fm_mark')}</button>
       </div>
       <label class="mt-3 flex items-center gap-2 text-xs text-slate-400">${t('triage_label')}
@@ -2568,43 +2584,89 @@ function openFinding(id){
 }
 function closeModal(){$('#fmodal').classList.add('hidden');state.openFindingId=null;document.body.style.overflow=''}
 
-/* ================= خطة الاستغلال اليدوي ================= */
+/* ================= خطة التحقق اليدوي ================= */
+/* Copy-ready, non-destructive verification command (bash / Kali) for one finding.
+   Matching uses the exact CWE number and the finding key/title (never list ids), URLs
+   are resolved with the URL API, and every dynamic value is single-quoted for the shell
+   so a hostile URL from a scanned site can never inject commands into the user's terminal. */
+function shellQuote(value){return `'${String(value).replace(/'/g,`'\\''`)}'`}
+function verificationUrl(finding){
+  const base=String(state.current?.target||'');
+  const baseUrl=()=>new URL(/^https?:\/\//i.test(base)?base:'https://'+base);
+  const ep=String(finding.ep||'').trim();
+  try{
+    if(/^https?:\/\//i.test(ep))return new URL(ep);
+    if(/^[/?]/.test(ep))return new URL(ep,baseUrl());
+    return base?baseUrl():null;
+  }catch{return null}
+}
 function exploitFor(finding){
   const en=state.lang==='en';
-  const host=String(state.current?.target||'TARGET').replace(/^https?:\/\//,'');
-  const url=state.current?.target||'https://TARGET';
-  const ep=finding.ep||'/';
-  const param=finding.param||'param';
-  const key=`${finding.id} ${finding.cwe||''} ${finding.title||''} ${finding.mod||''}`.toLowerCase();
-  const full=url+ep;
-  if(/sqli|sql|89/.test(key))return{tool:'sqlmap (tools\\sqlmap)',cmd:
-    `# ${en?'Non-destructive SQLi check (no dump) — run from the project root in PowerShell:':'فحص حقن SQL غير مدمّر (بدون تفريغ) — شغّله من جذر المشروع في PowerShell:'}\n`+
-    `tools\\python\\python.exe tools\\sqlmap\\sqlmap.py -u "${full}?${param}=1" --batch --level=1 --risk=1 --no-cast --flush-session`};
-  if(/jwt|347|346/.test(key))return{tool:'jwt_tool (tools\\jwt_tool)',cmd:
-    `# ${en?'Algorithm-confusion / alg:none tamper test — replace <TOKEN> with a real token:':'اختبار tamper وتخريب الخوارزمية — استبدل <TOKEN> بترميز حقيقي:'}\n`+
-    `tools\\python\\python.exe tools\\jwt_tool\\jwt_tool.py <TOKEN> -X a   # alg:none\n`+
-    `tools\\python\\python.exe tools\\jwt_tool\\jwt_tool.py <TOKEN> -X k   # key confusion`};
-  if(/ssrf|918/.test(key))return{tool:'curl',cmd:
-    `# ${en?'Point the vulnerable parameter at a host you control:':'وجّه المعامل المصاب إلى مضيف تتحكم به:'}\n`+
-    `curl.exe -s "${full}?${param}=http://<YOUR-CALLBACK-HOST>/hit" -i`};
-  if(/redirect|601/.test(key))return{tool:'curl',cmd:
-    `curl.exe -sI "${full}?${param}=//<YOUR-HOST>/"`};
-  if(/cmd|inject|78/.test(key))return{tool:'curl',cmd:
-    `# ${en?'Safe time-delay probe only — never destructive commands:':'بروب تأخير زمني آمن فقط — لا أوامر مدمّرة:'}\n`+
-    `curl.exe -s "${full}" --get --data-urlencode "${param}=;sleep 5;#" -w '\n%{time_total}\n'`};
-  if(/cookie|flag/.test(key))return{tool:'curl',cmd:
-    `# ${en?'Document only — no exploitation needed:':'توثيق فقط — لا يحتاج استغلالاً:'}\n`+
-    `curl.exe -sI "${full}" | Select-String -Pattern 'Set-Cookie'`};
-  if(/header|693|102|xss|79/.test(key))return{tool:'curl',cmd:
-    `# ${en?'Reflected XSS probe in a parameter you control (verify in your own browser):':'بروب انعكاس XSS في معامل تتحكم به (تحقق في متصفحك):'}\n`+
-    `curl.exe -s "${full}?${param}=%3Csvg%2Fonload%3Dalert(1)%3E" | Select-String -Pattern svg`};
-  if(/version|fingerprint|platform/.test(key))return{tool:'nuclei (tools\\nuclei)',cmd:
-    `# ${en?'Match exposed technology against nuclei CVE templates:':'طابق التقنية المكشوفة مع قوالب nuclei لـ CVE:'}\n`+
-    `tools\\nuclei\\nuclei.exe -u ${url} -t tools\\nuclei\\nuclei-templates-main\\http\\cves -severity high,critical`};
-  return{tool:'nuclei (tools\\nuclei)',cmd:
-    `# ${en?'Run nuclei CVE templates against the target, then read the matching template for manual exploitation:':'شغّل قوالب nuclei CVE على الهدف، ثم اقرأ القالب المطابق للاستغلال اليدوي:'}\n`+
-    `tools\\nuclei\\nuclei.exe -u ${url} -t tools\\nuclei\\nuclei-templates-main\\http\\cves -severity high,critical\n`+
-    `# ${en?'Or check the local sqlmap/nuclei output for the matching technique.':'أو تحقق من مخرجات sqlmap/nuclei المحلية عن التقنية المطابقة.'}`};
+  const say=(ar,english)=>`# ${en?english:ar}`;
+  const cwe=Number(String(finding.cwe||'').match(/CWE-(\d+)/i)?.[1]||0);
+  const kind=`${finding.k||finding.mod||''} ${finding.title||''} ${finding.source||''}`.toLowerCase();
+  const isCwe=(...ids)=>ids.includes(cwe);
+  const target=String(state.current?.target||'');
+  if(state.current?.profile==='artifact'||target.startsWith('artifact:')){
+    const file=finding.file&&finding.file!=='remote'?finding.file:'';
+    const line=Number(finding.line)||0;
+    return{tool:'sed / grep',cmd:file&&line
+      ?`${say('راجع الموقع المبلغ عنه في الشيفرة محلياً:','Review the reported location in the source locally:')}\nsed -n '${Math.max(1,line-3)},${line+3}p' ${shellQuote(file)}`
+      :`${say('راجع الملف محلياً وابحث عن النمط المبلغ عنه:','Review the file locally and search for the reported pattern:')}\ngrep -n -i ${shellQuote(String(finding.k||'secret').replace(/[-_]+/g,' ').split(' ')[0]||'secret')} ${shellQuote(file||'FILE')}`};
+  }
+  const url=verificationUrl(finding);
+  const href=url?url.href:'https://TARGET/';
+  const host=url?url.hostname:'TARGET';
+  const port=url?(url.port||(url.protocol==='http:'?'80':'443')):'443';
+  const params=url?[...url.searchParams.keys()]:[];
+  const param=finding.param&&finding.param!=='-'?finding.param:(params[0]||'');
+  const withValue=value=>{if(!url)return href;const copy=new URL(url.href);copy.searchParams.set(param||'q',value);return copy.href};
+  if(isCwe(89)||/sql[\s-]?inj|sqli|sqlmap/.test(kind)){
+    const sqlUrl=params.length||param?(param&&!params.length?withValue('1'):href):`${url?url.origin+url.pathname:href}?PARAM=1`;
+    return{tool:'sqlmap',cmd:`${say('تأكيد غير مدمّر لحقن SQL — بدون --dump أو --dbs أو أي استخراج بيانات:','Non-destructive SQL injection confirmation — no --dump, --dbs or any data extraction:')}\n`+
+      (params.length||param?'':`${say('استبدل PARAM باسم المعامل المتأثر:','Replace PARAM with the affected parameter name:')}\n`)+
+      `sqlmap -u ${shellQuote(sqlUrl)} --batch --level=1 --risk=1 --technique=BEU --flush-session`};
+  }
+  if(isCwe(79,80)||/\bxss\b|cross[\s-]site scripting/.test(kind)){
+    const marker='reasonix<x7>';
+    return{tool:'curl',cmd:`${say('فحص انعكاس آمن بعلامة نصية (بدون تنفيذ سكربت). ظهور العلامة بدون ترميز يعني أن المدخل ينعكس دون حماية:','Safe reflection check with a text marker (no script runs). If the marker comes back unencoded, input is reflected without output encoding:')}\n`+
+      `curl -s ${shellQuote(withValue(marker))} | grep -F ${shellQuote(marker)}`};
+  }
+  if(isCwe(601)||/open[\s-]?redirect/.test(kind))
+    return{tool:'curl',cmd:`${say('تحقق إن كان المعامل يعيد التوجيه لنطاق خارجي:','Check whether the parameter redirects to an external domain:')}\n`+
+      `curl -s -o /dev/null -w '%{http_code} %{redirect_url}\\n' ${shellQuote(withValue('https://example.org/'))}`};
+  if(isCwe(918)||/\bssrf\b/.test(kind))
+    return{tool:'curl',cmd:`${say('استخدم مضيف استقبال تتحكم به (مثل interactsh) وراقب وصول الطلب:','Use a callback host you control (e.g. interactsh) and watch for the incoming request:')}\n`+
+      `curl -s -i ${shellQuote(withValue('http://YOUR-CALLBACK-HOST/reasonix'))}`};
+  if(isCwe(77,78)||/command[\s-]injection|os command/.test(kind))
+    return{tool:'curl',cmd:`${say('قارن زمن الاستجابة مع طلب عادي؛ تأخير قرابة 5 ثوانٍ يشير لتنفيذ أوامر (بروب زمني آمن فقط):','Compare the response time with a normal request; a ~5 s delay indicates command execution (safe time probe only):')}\n`+
+      `curl -s -o /dev/null -w '%{time_total}s\\n' ${shellQuote(href)}\n`+
+      `curl -s -o /dev/null -w '%{time_total}s\\n' ${shellQuote(withValue('1;sleep 5'))}`};
+  if(isCwe(1004,614,1275)||/cookie/.test(kind))
+    return{tool:'curl',cmd:`${say('اعرض خصائص الكوكيز (Secure / HttpOnly / SameSite) دون تخزين القيم:','Show cookie attributes (Secure / HttpOnly / SameSite) without storing values:')}\n`+
+      `curl -sI ${shellQuote(href)} | grep -i '^set-cookie' | sed -E 's/=[^;]*/=<redacted>/'`};
+  if(isCwe(942,346)||/\bcors\b/.test(kind))
+    return{tool:'curl',cmd:`${say('أرسل Origin غير موثوق وتحقق إن كان يُعكس مع السماح بالاعتماديات:','Send an untrusted Origin and check whether it is reflected with credentials allowed:')}\n`+
+      `curl -sI -H 'Origin: https://untrusted.example' ${shellQuote(href)} | grep -i '^access-control-allow'`};
+  if(isCwe(295,326,327,310,319)||/\btls\b|\bssl\b|certificate|cipher|hsts/.test(kind))
+    return{tool:'sslscan',cmd:`${say('أعد فحص إعدادات TLS والشهادة:','Re-check TLS settings and the certificate:')}\nsslscan ${shellQuote(`${host}:${port}`)}`};
+  if(isCwe(693,1021,1022)||/header|csp|content-security|clickjacking|x-frame|referrer/.test(kind))
+    return{tool:'curl',cmd:`${say('اعرض ترويسات الأمان الحالية:','Show the current security headers:')}\n`+
+      `curl -sI ${shellQuote(href)} | grep -iE '^(content-security-policy|strict-transport-security|x-frame-options|x-content-type-options|referrer-policy|permissions-policy):'`};
+  if(/nmap|open[\s-]tcp|open port/.test(kind)){
+    const portMatch=String(finding.ep||'').match(/:(\d{1,5})\/(tcp|udp)/i);
+    return{tool:'nmap',cmd:`${say('تحقق من الخدمة على المنفذ المرصود:','Verify the service on the observed port:')}\n`+
+      `nmap -Pn -sV -p ${portMatch?portMatch[1]:port} ${shellQuote(host)}`};
+  }
+  if(isCwe(347,345)||/\bjwt\b/.test(kind))
+    return{tool:'base64',cmd:`${say('افحص خوارزمية التوقيع في ترويسة الرمز فقط (استبدل TOKEN):','Inspect only the signing algorithm in the token header (replace TOKEN):')}\n`+
+      `printf '%s' 'TOKEN' | cut -d. -f1 | tr '_-' '/+' | base64 -d 2>/dev/null; echo`};
+  if(isCwe(200,215,497,538,527,530,548,552,540,209)||/exposure|exposed|\.env|\.git|backup|listing|phpinfo|swagger|actuator|disclos|sensitive|version|banner|x-powered|fingerprint|admin|panel/.test(kind))
+    return{tool:'curl',cmd:`${say('أكّد حالة الوصول وحجم الاستجابة فقط — دون حفظ أو عرض المحتوى:','Confirm only the access status and response size — without saving or printing the content:')}\n`+
+      `curl -s -o /dev/null -w '%{http_code} %{size_download} bytes\\n' ${shellQuote(href)}\n`+
+      `curl -sI ${shellQuote(href)} | grep -iE '^(server|x-powered-by|content-type):'`};
+  return{tool:'nuclei',cmd:`${say('أعد تشغيل قوالب nuclei على المسار المتأثر للتأكد من بقاء النتيجة بعد الإصلاح:','Re-run nuclei templates against the affected URL to confirm whether the finding persists after the fix:')}\n`+
+    `nuclei -u ${shellQuote(href)} -severity low,medium,high,critical -rate-limit 10`};
 }
 function renderExploitPlanModal(){
   const c=state.current;if(!c)return;
@@ -2619,7 +2681,7 @@ function renderExploitPlanModal(){
         <b class="text-sm text-white">${i+1}. ${esc(localizedFindingText(f,'title'))}</b>
         <span class="ms-auto font-mono2 text-[10px] text-slate-500">${esc(f.id)} · ${esc(f.cwe||'')}</span>
       </div>
-      <div class="text-[11px] text-slate-500">${en?'Tool:':'الأداة:'} <span class="text-neon-cyan">${x.tool}</span></div>
+      <div class="text-[11px] text-slate-500">${en?'Tool:':'الأداة:'} <span class="text-neon-cyan">${esc(x.tool)}</span></div>
       <div class="term rounded-lg p-3 relative">
         <pre class="font-mono2 text-[11px] whitespace-pre-wrap text-emerald-200 leading-5">${esc(x.cmd)}</pre>
         <button type="button" class="absolute top-2 end-2 btn-ghost text-[10px] px-2 py-1 rounded" data-action="copy-exploit" data-cmd-target="ep-cmd-${i}">${t('exploit_copy')}</button>
@@ -2634,7 +2696,7 @@ function showFindingExploit(id){
   const f=state.current?.findings.find(x=>x.id===id);if(!f)return;
   const x=exploitFor(f);const en=state.lang==='en';
   const holder=document.createElement('div');holder.className='mt-3 rounded-lg border border-amber-400/30 p-3';
-  holder.innerHTML=`<h4 class="font-bold text-amber-200 mb-2 text-sm">⚔️ ${t('exploit_single_title')} — <span class="text-neon-cyan">${x.tool}</span></h4>
+  holder.innerHTML=`<h4 class="font-bold text-amber-200 mb-2 text-sm">🧪 ${t('exploit_single_title')} — <span class="text-neon-cyan">${esc(x.tool)}</span></h4>
     <div class="term rounded-lg p-3"><pre class="font-mono2 text-[11px] whitespace-pre-wrap text-emerald-200 leading-5">${esc(x.cmd)}</pre></div>
     <p class="text-[11px] text-amber-200/80 mt-2">${t('exploit_note')}</p>`;
   $('#fm-body').appendChild(holder);
@@ -2906,7 +2968,7 @@ async function sarifReport(){
     return result;
   });
   return {$schema:'https://json.schemastore.org/sarif-2.1.0.json',version:'2.1.0',runs:[{
-    tool:{driver:{name:'Reasonix Ethical Hacker',informationUri:'https://github.com/hamzarajeh168-boop/nashmi-ride-web',rules}},
+    tool:{driver:{name:'Reasonix Ethical Hacker',informationUri:'https://github.com/reasonix2007-a11y/Reasonix-ethical-hacker',rules}},
     invocations:[{executionSuccessful:true,properties:{scanId:scan.id,target:scan.target,profile:scan.profile,date:scan.date,coverage:coverageCounts(scan),exportIntegrity:{algorithm:'SHA-256',digest,note:'Digest only; not a digital signature.'},comparison:comparison?{baselineId:comparison.baselineId,added:comparison.added,resolved:comparison.resolved,unchanged:comparison.unchanged}:null}}],
     results
   }]};
@@ -3112,30 +3174,101 @@ async function sendMsg(msg){
   state.chatTranscript.push({q});state.chatTranscript=state.chatTranscript.slice(-8);
   bubble(esc(q).replace(/\n/g,'<br>'),true);
   const typing=bubble('<span class="typing-dot inline-block"></span> <span class="typing-dot inline-block"></span> <span class="typing-dot inline-block"></span>',false);
-  let aiText='', aiRaw='';
+  let aiText='', aiRaw='', aiNotice='';
   if(state.settings.aiApiKey){
     try{
+      const history=state.chatTranscript.slice(0,-1).filter(item=>item.q&&item.a)
+        .map(item=>({q:String(item.q).slice(0,2000),a:String(item.a).slice(0,4000)})).slice(-6);
       const response=await fetch('/api/ai/ask',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({question:q,history:state.chatTranscript.slice(0,-1).map(item=>({q:item.q||'',a:item.a||''})).slice(-6)})});
+        body:JSON.stringify({question:q,context:buildAiScanContext(),history})});
       const data=await response.json().catch(()=>({}));
-      if(response.ok&&data.text){aiRaw=String(data.text);aiText=esc(aiRaw).replace(/\n/g,'<br>');}
-    }catch{}
+      if(response.ok&&data.text){aiRaw=String(data.text);aiText=renderAgentMarkdown(aiRaw);}
+      else if(response.status===401)aiNotice=t('ai_session_expired');
+      else aiNotice=t('ai_provider_failed').replace('{reason}',String(data.message||data.error||('HTTP '+response.status)).slice(0,300));
+    }catch(error){aiNotice=t('ai_provider_failed').replace('{reason}',String(error?.message||error).slice(0,200))}
   }
   if(!aiText){
     await sleep(500+Math.random()*700);
-    aiText=aiReply(q);
+    aiText=(aiNotice?`<div class="mb-2 rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs leading-6 text-amber-200">⚠ ${esc(aiNotice)}</div>`:'')+aiReply(q);
   }else{
     state.chatTranscript[state.chatTranscript.length-1].a=aiRaw;
   }
   typing.querySelector('div').innerHTML=aiText;
   $('#chat').scrollTop=1e9;
 }
+/* Bounded plain-text summary of the current real scan, sent to the agent as data. */
+function buildAiScanContext(){
+  const scan=state.current;if(!scan||!Array.isArray(scan.findings))return '';
+  const order={critical:0,high:1,medium:2,low:3,info:4};
+  const open=scan.findings.filter(f=>!f.isFixed).slice().sort((a,b)=>(order[a.sev]??5)-(order[b.sev]??5));
+  const counts=open.reduce((acc,f)=>(acc[f.sev]=(acc[f.sev]||0)+1,acc),{});
+  const clip=(value,max)=>String(value??'').replace(/\s+/g,' ').trim().slice(0,max);
+  const lines=[`target: ${clip(scan.target,300)}`,`profile: ${clip(scan.profile||'-',20)} | date: ${clip(scan.date||'-',40)} | score: ${clip(scan.score,8)}/100`,
+    `open findings: ${open.length} (critical ${counts.critical||0}, high ${counts.high||0}, medium ${counts.medium||0}, low ${counts.low||0}, info ${counts.info||0})`];
+  if(scan.engine)lines.push(`engine: ${clip(scan.engine,160)}`);
+  const tools=(scan.tools||[]).filter(tool=>tool&&tool.status&&tool.status!=='not-applicable').slice(0,40);
+  if(tools.length)lines.push('tools: '+tools.map(tool=>`${clip(tool.id||tool.name,40)}=${clip(tool.status,20)}`).join(', '));
+  lines.push('findings:');
+  let text=lines.join('\n');
+  for(const [index,f] of open.entries()){
+    const where=f.ep&&f.ep!=='-'?f.ep:(f.file&&f.file!=='remote'?`${f.file}:${f.line||0}`:'-');
+    const evidence=(f.ev||[]).slice(0,3).map(item=>clip(item,240)).filter(Boolean).join(' | ');
+    const entry=`${index+1}. [${String(f.sev).toUpperCase()}] ${clip(f.title,200)} | ${clip(f.cwe||'CWE-Unknown',20)} | CVSS ${clip(f.cvss??0,5)} | at: ${clip(where,300)}`+
+      `${f.param&&f.param!=='-'?` | param: ${clip(f.param,80)}`:''}${f.source?` | source: ${clip(f.source,60)}`:''}${evidence?`\n   evidence: ${evidence}`:''}`;
+    if(text.length+entry.length>10500){text+=`\n… ${open.length-index} more finding(s) omitted for length`;break}
+    text+='\n'+entry;
+  }
+  const notes=(scan.tools||[]).filter(tool=>['ok','error','timeout','partial','blocked'].includes(tool?.status)&&tool.output).slice(0,12)
+    .map(tool=>`- ${clip(tool.id||tool.name,40)} (${clip(tool.status,12)}): ${clip(tool.output,220)}`);
+  for(const note of notes){if(text.length+note.length>11800)break;text+=(text.includes('\ntool notes:')?'':'\ntool notes:')+'\n'+note}
+  return text;
+}
+/* Safe Markdown subset for agent replies: everything is escaped first, then only
+   fixed tags are added (code blocks, inline code, bold, headings, lists, tables). */
+function renderAgentMarkdown(raw){
+  const blocks=[];
+  let source=String(raw||'').replace(/\r\n?/g,'\n').replace(/```[^\n]*\n([\s\S]*?)```/g,(_,code)=>{blocks.push(code.replace(/\n$/,''));return `\u0000${blocks.length-1}\u0000`});
+  const inline=value=>esc(value).replace(/`([^`\n]+)`/g,'<code class="rounded bg-white/10 px-1 font-mono2 text-xs">$1</code>').replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>');
+  const out=[];let table=[];
+  const flushTable=()=>{
+    if(!table.length)return;
+    const rows=table.filter(row=>!/^\s*\|?\s*:?-{2,}/.test(row)).map(row=>row.trim().replace(/^\||\|$/g,'').split('|').map(cell=>inline(cell.trim())));
+    out.push(`<div class="my-2 overflow-x-auto"><table class="min-w-full text-xs border-collapse">${rows.map((cells,index)=>`<tr>${cells.map(cell=>index?`<td class="border border-white/10 px-2 py-1 align-top">${cell}</td>`:`<th class="border border-white/10 px-2 py-1 text-start">${cell}</th>`).join('')}</tr>`).join('')}</table></div>`);
+    table=[];
+  };
+  for(const line of source.split('\n')){
+    if(/^\s*\|.*\|\s*$/.test(line)){table.push(line);continue}
+    flushTable();
+    const code=line.match(/^\u0000(\d+)\u0000$/);
+    if(code){out.push(`<pre class="term my-2 rounded-lg p-3 font-mono2 text-xs whitespace-pre-wrap break-all">${esc(blocks[Number(code[1])])}</pre>`);continue}
+    const heading=line.match(/^\s{0,3}#{1,6}\s+(.*)$/);
+    if(heading){out.push(`<b class="mt-2 block">${inline(heading[1])}</b>`);continue}
+    const bullet=line.match(/^\s*[-*•]\s+(.*)$/);
+    out.push(bullet?`• ${inline(bullet[1])}<br>`:`${inline(line)}<br>`);
+  }
+  flushTable();
+  return out.join('').replace(/\u0000(\d+)\u0000/g,(_,index)=>`<code>${esc(blocks[Number(index)]||'')}</code>`).replace(/(<br>)+$/,'');
+}
 function clearChat(){state.aiHistory=[];state.chatTranscript=[];renderChatTranscript()}
+function sameScanTarget(a,b){
+  const key=value=>{try{const url=new URL(/^https?:\/\//i.test(value)?value:'https://'+value);return url.host.toLowerCase().replace(/^www\./,'')}catch{return String(value||'').trim().toLowerCase()}};
+  return key(a)===key(b);
+}
+/* The agent runs a real scan first (consent, scope and confirmations included), then
+   asks the AI provider to analyse the actual results instead of inventing them. */
 async function startAiAgent(){
   if(!state.settings.aiApiKey){toast(t('agent_no_key'),'warn');go('settings');setTimeout(()=>{$('#set-ai-key')?.focus()},350);return}
   const target=$('#target')?.value.trim()||'';
   if(!validTarget(target)){toast(t('agent_no_target'),'warn');go('scanner');setTimeout(()=>{$('#target')?.focus()},350);return}
-  const en=state.lang==='en';
+  if(state.scanning){toast(t('toast_running'),'err');return}
+  const hasScan=scan=>Boolean(scan?.real&&scan.profile!=='artifact'&&sameScanTarget(scan.target,target));
+  if(!hasScan(state.current)){
+    toast(t('agent_scanning_first'),'info');
+    go('scanner');
+    const before=state.current;
+    await startScan();
+    if(state.current===before||!hasScan(state.current)){toast(t('agent_scan_needed'),'warn');return}
+  }
   const prompt=`${t('agent_prompt_header')} ${target}\n\n${t('agent_prompt_body')}`;
   go('assistant');setTimeout(()=>{sendMsg(prompt)},350);
 }
@@ -3231,7 +3364,7 @@ function updateModsEngines(){
 
 /* ================= التنبيهات ================= */
 function toast(msg,type='info'){
-  const colors={ok:'border-emerald-500/50 text-emerald-300',err:'border-red-500/50 text-red-300',info:'border-neon-purple/50 text-purple-200'};
+  const colors={ok:'border-emerald-500/50 text-emerald-300',err:'border-red-500/50 text-red-300',warn:'border-amber-400/50 text-amber-200',info:'border-neon-purple/50 text-purple-200'};
   const d=document.createElement('div');
   d.className='glass-strong rounded-xl px-4 py-3 text-sm font-bold border '+colors[type]+' animate-rise';
   d.textContent=msg;$('#toasts').appendChild(d);

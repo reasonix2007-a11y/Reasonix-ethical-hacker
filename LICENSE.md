@@ -1,21 +1,15 @@
-MIT License
+Copyright (c) 2026 Reasonix. All rights reserved.
 
-Copyright (c) 2022 ProjectDiscovery, Inc.
+This software and its source code are proprietary and confidential.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+No part of this repository may be copied, modified, distributed, published,
+sublicensed, reverse engineered, or used to create derivative works, in whole or
+in part, without the prior written permission of the copyright holder.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Access to the hosted Reasonix service does not grant any right to the source code.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+Third-party tools invoked by Reasonix (for example Nmap, Nuclei, sqlmap, Nikto and
+OWASP ZAP) remain subject to their own licenses and are not covered by this notice.
+
+جميع الحقوق محفوظة © 2026 Reasonix. هذا البرنامج وشيفرته المصدرية ملكية خاصة وسرية،
+ولا يجوز نسخه أو تعديله أو توزيعه أو نشره أو استخدامه كلياً أو جزئياً دون إذن خطي مسبق.

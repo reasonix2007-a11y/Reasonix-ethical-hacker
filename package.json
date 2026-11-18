@@ -1,8 +1,12 @@
 {
   "name": "reasonix-ethical-hacker",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "private": true,
+  "description": "Ethical security-assessment platform with real Kali tool integrations and an AI analysis agent (authorized targets only).",
+  "main": "serve.mjs",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "node serve.mjs",
     "start:windows": "powershell.exe -NoProfile -File .\\start-reasonix.ps1",
@@ -11,11 +15,11 @@
     "tools:check": "node setup-tools.mjs --check",
     "tools:install": "node setup-tools.mjs --install",
     "test:qa": "node --test qa-scan-finding-quality.mjs qa-scan-integrations.mjs",
-    "test": "node qa-check.mjs && node qa-artifact.mjs && node qa-repository.mjs && node qa-scan-mode.mjs && node qa-scan-scope.mjs && node qa-scan-auth.mjs && node qa-scan-integrations.mjs && node qa-scan-finding-quality.mjs && node qa-vulnerable-site.mjs && node qa-compliance.mjs"
+    "test": "node qa-check.mjs && node qa-artifact.mjs && node qa-repository.mjs && node qa-scan-mode.mjs && node qa-scan-scope.mjs && node qa-scan-auth.mjs && node qa-scan-integrations.mjs && node qa-scan-finding-quality.mjs && node qa-vulnerable-site.mjs && node qa-compliance.mjs && node qa-ai-agent.mjs && node qa-quick-scan.mjs"
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "UNLICENSED",
   "type": "commonjs",
   "devDependencies": {
     "playwright-core": "^1.63.0"

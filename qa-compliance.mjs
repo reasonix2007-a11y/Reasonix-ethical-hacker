@@ -92,8 +92,10 @@ assert.match(server, /authenticated-session-required/u);
 assert.match(server, /integrity verification failed/u);
 assert.match(serve, /x-reasonix-signature/u);
 assert.match(serve, /const anonymousQuickScan = req\.method === 'POST' && pathname === '\/quick-scan'/u);
-assert.match(serve, /if \(!session && !anonymousQuickScan\)/u,
-  'only the quick-scan POST may pass the session gate anonymously');
+assert.match(serve, /const anonymousHealth = req\.method === 'GET' && pathname === '\/health'/u,
+  'only the non-sensitive GET /health probe is exempt besides the quick-scan POST');
+assert.match(serve, /if \(!session && !anonymousQuickScan && !anonymousHealth\)/u,
+  'only the quick-scan POST and the health probe may pass the session gate anonymously');
 assert.match(serve, /'\/file-scan', '\/quick-scan'/u);
 assert.match(serve, /anonymous-\$\{identityIp\}/u);
 assert.match(serve, /pathname === '\/quick-scan' \? 5/u,
