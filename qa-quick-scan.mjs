@@ -14,8 +14,51 @@ process.env.REASONIX_DATA_KEY = 'cd'.repeat(32);
 process.env.REASONIX_CONFIG_PATH = configPath;
 process.env.REASONIX_AUDIT_LOG_PATH = path.join(workDir, 'audit.log');
 
-const { default: scanner, parseSqlmapCliFindings, tenantScopeFor } =
+const { default: scanner, parseSqlmapCliFindings, parseSqlmapDump, parseDalfoxOutput, tenantScopeFor } =
   await import(`./scan-server.mjs?quick=${Date.now()}`);
+
+/* ---- sqlmap enumeration + dump parsing (used by the bounded extraction proof) ---- */
+const enumDump = parseSqlmapDump([
+  'back-end DBMS: MySQL >= 5.0',
+  'current database:    shopdb',
+  'available databases [2]:',
+  '[*] information_schema',
+  '[*] shopdb',
+  '',
+  'Database: shopdb',
+  '[2 tables]',
+  '+----------+', '| products |', '| users    |', '+----------+',
+].join('\n'));
+assert.equal(enumDump.dbms, 'MySQL >= 5.0');
+assert.equal(enumDump.currentDb, 'shopdb');
+assert.deepEqual(enumDump.databases, ['information_schema', 'shopdb']);
+assert.deepEqual(enumDump.tables, ['products', 'users']);
+const rowDump = parseSqlmapDump([
+  'Database: shopdb', 'Table: users', '[3 entries]',
+  '+----+------------------+----------+', '| id | email            | username |',
+  '+----+------------------+----------+', '| 1  | admin@demo.local | admin    |',
+  '| 2  | a@demo.local     | alice    |', '+----+------------------+----------+',
+].join('\n')).dump;
+assert.equal(rowDump.table, 'users');
+assert.deepEqual(rowDump.columns, ['id', 'email', 'username']);
+assert.equal(rowDump.rows.length, 2);
+assert.deepEqual(rowDump.rows[0], ['1', 'admin@demo.local', 'admin']);
+assert.equal(parseSqlmapDump('nothing here').dump, null);
+
+/* ---- dalfox JSON → XSS findings (verified high, reflected medium); junk ignored ---- */
+const dalfox = parseDalfoxOutput(JSON.stringify([
+  { type: 'V', param: 'q', data: 'https://t/?q=<svg/onload=alert(1)>', cwe: 'CWE-79' },
+  { type: 'R', param: 'name', data: 'https://t/?name=x' },
+  { type: 'X', param: 'ignore', data: 'y' },
+]), 'https://t/');
+assert.equal(dalfox.length, 2);
+assert.equal(dalfox[0].sev, 'high');
+assert.equal(dalfox[0].cwe, 'CWE-79');
+assert.equal(dalfox[1].sev, 'medium');
+assert.equal(parseDalfoxOutput('', 'https://t/').length, 0);
+assert.equal(parseDalfoxOutput('not json at all', 'https://t/').length, 0);
+// JSONL form is also accepted.
+assert.equal(parseDalfoxOutput('{"type":"V","param":"a","data":"https://t/?a=1"}', 'https://t/').length, 1);
 
 /* ---- sqlmap summary: two techniques on one parameter collapse into one finding ---- */
 const confirmed = parseSqlmapCliFindings([

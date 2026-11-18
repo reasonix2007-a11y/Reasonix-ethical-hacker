@@ -11,6 +11,32 @@ const VULN_USERS = [
   { id: 2, email: 'user@demo.local', role: 'user' },
 ];
 
+// A real but intentionally injectable SQLite backend with CLEARLY FAKE data, so sqlmap can
+// genuinely confirm AND extract (for training/CTF practice) without exposing anything real.
+// All passwords/emails are obviously synthetic. Loopback only. If node:sqlite is unavailable
+// the endpoints fall back to the earlier simulated responses.
+let db = null;
+try {
+  const { DatabaseSync } = await import('node:sqlite');
+  db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price TEXT, owner_email TEXT);
+    CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, email TEXT, password_hash TEXT, role TEXT);
+    INSERT INTO products (id,name,price,owner_email) VALUES
+      (1,'Starter Plan','0','owner1@demo.local'),
+      (2,'Pro Plan','49','owner2@demo.local'),
+      (3,'Enterprise Plan','199','owner3@demo.local');
+    INSERT INTO users (id,username,email,password_hash,role) VALUES
+      (1,'admin','admin@demo.local','DEMO-FAKE$2y$10$notarealhashAAAAAAAAAA','admin'),
+      (2,'alice','alice@demo.local','DEMO-FAKE$2y$10$notarealhashBBBBBBBBBB','user'),
+      (3,'bob','bob@demo.local','DEMO-FAKE$2y$10$notarealhashCCCCCCCCCC','user');
+  `);
+} catch { db = null; }
+
+// Deliberately vulnerable: the id is concatenated straight into the SQL (never do this in
+// real code). Returns rows, or throws so the caller can surface a DB error (error-based).
+function injectableQuery(sql) { return db.prepare(sql).all(); }
+
 // A scanning target must survive malformed requests ("//", bad escapes, odd methods)
 // that fuzzers and scanners send on purpose; one bad request must not stop the server.
 const server = http.createServer((req, res) => {
@@ -57,12 +83,24 @@ function handleRequest(req, res) {
 
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
 
-  // ثغرة 6: SQLi وهمي — يشبه سلوك حقن Boolean/Error فعلياً ليتعرف عليه sqlmap
+  // ثغرة 6: حقن SQL حقيقي — المعامل id يُدمج مباشرة في الاستعلام (بيانات وهمية فقط).
   if (path === '/product' || path === '/') {
     const id = q.get('id');
     if (id) {
-      // محاكاة SQLi: القيم الرقمية تعمل، شرط AND الصحيح/الخاطئ يغيّر الاستجابة (Boolean-based)،
-      // وحمولات الحقن الأخرى تسبب خطأ SQL — بيانات وهمية فقط، ولا توجد قاعدة بيانات حقيقية.
+      if (db) {
+        // Genuinely injectable: UNION/boolean/error all work; reflects `name` so UNION dumps show.
+        const sql = `SELECT id, name, price FROM products WHERE id = ${id}`;
+        try {
+          const rows = injectableQuery(sql);
+          if (!rows.length) return res.end('<html><head><title>No product</title></head><body><h1>No matching product</h1></body></html>');
+          const body = rows.map(r => `<li>Product #${r.id ?? '?'}: ${r.name ?? ''} — ${r.price ?? ''}</li>`).join('');
+          return res.end(`<html><head><title>Product ${id}</title></head><body><h1>Products</h1><ul>${body}</ul></body></html>`);
+        } catch (error) {
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          return res.end(`SQLite error near query: ${String(error.message).slice(0, 300)}`);
+        }
+      }
+      // Fallback (no node:sqlite): simulate boolean/error behaviour only.
       const booleanProbe = id.match(/^(\d+)\s+AND\s+(\d+)\s*=\s*(\d+)$/i);
       if (/^\d+$/.test(id) || (booleanProbe && booleanProbe[2] === booleanProbe[3])) {
         const productId = Number(booleanProbe ? booleanProbe[1] : id);
@@ -153,15 +191,24 @@ function handleRequest(req, res) {
     return res.end('Traceback (most recent call last):\n  File "C:\\www\\demo\\app.py", line 42, in handler\n    raise ValueError("bad input")\nValueError: bad input\n');
   }
 
-  // ثغرة 18: نقطة API بمعاملات لـ SQLi
+  // ثغرة 18: نقطة API قابلة للحقن (id يُدمج مباشرة في الاستعلام).
   if (path === '/api/user') {
     const id = q.get('id') || q.get('uid');
-    if (id && /^\d+$/.test(id)) {
-      res.setHeader('Content-Type', 'application/json');
-      const u = VULN_USERS[Number(id) % VULN_USERS.length];
-      return res.end(JSON.stringify({ id: Number(id), email: u.email, role: u.role, ts: crypto.randomBytes(4).toString('hex') }));
-    }
     if (id) {
+      res.setHeader('Content-Type', 'application/json');
+      if (db) {
+        try {
+          const rows = injectableQuery(`SELECT id, username, email, role FROM users WHERE id = ${id}`);
+          return res.end(JSON.stringify({ rows, ts: crypto.randomBytes(4).toString('hex') }));
+        } catch (error) {
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          return res.end(`SQLite error: ${String(error.message).slice(0, 300)}`);
+        }
+      }
+      if (/^\d+$/.test(id)) {
+        const u = VULN_USERS[Number(id) % VULN_USERS.length];
+        return res.end(JSON.stringify({ id: Number(id), email: u.email, role: u.role, ts: crypto.randomBytes(4).toString('hex') }));
+      }
       res.writeHead(500, { 'Content-Type': 'text/plain' });
       return res.end(`mysql_fetch_assoc(): supplied argument is not a valid MySQL result near '${id}'`);
     }

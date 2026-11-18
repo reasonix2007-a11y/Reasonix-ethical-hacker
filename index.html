@@ -260,6 +260,8 @@ tailwind.config = {
   /* شريط التمرير */
   ::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14)}
   ::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.22)}
+  /* Copy deterrent for the extraction-proof panel (visual only; screenshots still work). */
+  .no-copy,.no-copy *{-webkit-user-select:none;-moz-user-select:none;user-select:none;-webkit-touch-callout:none}
 </style>
 </head>
 <body class="bg-obsidian text-slate-200 font-ar antialiased overflow-x-hidden">
@@ -618,6 +620,8 @@ tailwind.config = {
                     <span data-i18n="optional_zap">OWASP ZAP API: زحف محدود وفحص سلبي فقط؛ لا يشغّل الفحص النشط. لا يدعم جلسات الدخول هنا.</span></label>
                   <label class="flex items-start gap-2 text-xs leading-5 text-slate-400"><input id="scan-enable-heuristic-fuzzing" class="mt-1 accent-emerald-400" type="checkbox">
                     <span data-i18n="optional_heuristic_fuzzing">مسبار سلوكي محدود: طلبات GET حميدة ومتسلسلة على مسارات من النطاق نفسه؛ يتوقف عند 401/403/429 أو أخطاء 5xx ولا يتجاوز الحماية أو يستخرج بيانات.</span></label>
+                  <label class="flex items-start gap-2 text-xs leading-5 text-amber-300/90"><input id="scan-enable-extraction" class="mt-1 accent-amber-400" type="checkbox">
+                    <span data-i18n="optional_extraction">⚠ استخراج بيانات كإثبات (النمط العميق): عند تأكيد حقن SQL يستخرج sqlmap عيّنة حقيقية محدودة (حتى 3 صفوف) لإثبات الخطورة. فعّله فقط على هدف مخوّل لك صراحةً باستخراج بياناته؛ يطلب تأكيداً إضافياً ويُسجّل في سجل التدقيق.</span></label>
                   <p class="text-[11px] leading-5 text-slate-500" data-i18n="optional_engines_deep">تعمل هذه التكاملات فقط في نمط «عميق» وعند ضبط عنوان API محلي؛ ستظهر حالة التخطي وسببها في التقرير.</p>
                 </fieldset>
               </div>
@@ -2030,6 +2034,19 @@ function normalizeEvidenceDetail(value){
     source:value.source==null?null:text(value.source,120)
   };
 }
+function normalizeExtractedData(value){
+  if(!value||typeof value!=='object')return null;
+  const s=(v,max=120)=>String(v??'').slice(0,max);
+  const arr=(items,n,max)=>Array.isArray(items)?items.slice(0,n).map(x=>s(x,max)):[];
+  let dump=null;
+  if(value.dump&&typeof value.dump==='object'&&Array.isArray(value.dump.columns)&&Array.isArray(value.dump.rows)){
+    const cols=value.dump.columns.slice(0,30).map(c=>s(c,80));
+    dump={table:s(value.dump.table,120),columns:cols,
+      rows:value.dump.rows.slice(0,3).map(r=>(Array.isArray(r)?r:[]).slice(0,cols.length||30).map(c=>s(c,200)))};
+  }
+  return {dbms:s(value.dbms,80),currentDb:s(value.currentDb,120),
+    databases:arr(value.databases,20,120),tables:arr(value.tables,50,120),dump};
+}
 function normalizeFinding(f,index){
   const text=(value,max=4000)=>String(value??'').slice(0,max);
   const mod=text(f.k||'scanner',40).replace(/[^a-z0-9_-]/gi,'')||'scanner';
@@ -2057,7 +2074,8 @@ function normalizeFinding(f,index){
     ai:'',engines:[],source:text(f.source||'',120),ep:text(f.ep||'-',1000),param:text(f.param||f.evidenceDetail?.parameter||'-',160),
     payload:text(f.payload||f.evidenceDetail?.payload||'',1000),
     responseExcerpt:text(f.responseExcerpt||f.evidenceDetail?.responseExcerpt||'',1200),
-    file:text(f.file||'remote',400),line:Number.isInteger(f.line)&&f.line>0?f.line:0,real:true,scoreExcluded:f.scoreExcluded===true};
+    file:text(f.file||'remote',400),line:Number.isInteger(f.line)&&f.line>0?f.line:0,real:true,scoreExcluded:f.scoreExcluded===true,
+    extractedData:normalizeExtractedData(f.extractedData)};
 }
 function remediationCodeMarkup(f){
   const guide=f.remediationGuide||{};
@@ -2089,7 +2107,7 @@ function remediationCodeMarkup(f){
     ${!after?`<p class="text-xs text-slate-400">${esc(noFix)}</p>`:''}
   </section>`;
 }
-let activeScanId=null,activeScanController=null,activeScanCancelRequested=false;
+let activeScanId=null,activeScanController=null,activeScanCancelRequested=false,extractionConfirmed=false;
 async function cancelScan(){
   if(!state.scanning||activeScanCancelRequested)return;
   activeScanCancelRequested=true;
@@ -2122,7 +2140,8 @@ async function runRealScan(target,onLine,profile='full',activeTestsConfirmed=fal
       proxy:$('#scan-proxy')?.value.trim()||'',
       enableSqlmap:profile==='deep'&&activeTestsConfirmed,
       enableZap:$('#scan-enable-zap')?.checked===true,
-      enableHeuristicFuzzing:$('#scan-enable-heuristic-fuzzing')?.checked===true
+      enableHeuristicFuzzing:$('#scan-enable-heuristic-fuzzing')?.checked===true,
+      confirmExtraction:profile==='deep'&&$('#scan-enable-extraction')?.checked===true&&extractionConfirmed
     };
     const start=await fetch(SCAN_SERVER+'/scan/start',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({target,profile,auth,activeTestsConfirmed,consentToken:sessionConsent?.token||''}),signal:c.signal});
     const started=await start.json();
@@ -2250,7 +2269,8 @@ async function runRealScan(target,onLine,profile='full',activeTestsConfirmed=fal
 }
 function clearScanCredentials(){
   for(const id of ['scan-cookie','scan-authorization','scan-custom-headers','scan-proxy'])if($('#'+id))$('#'+id).value='';
-  for(const id of ['scan-enable-zap','scan-enable-heuristic-fuzzing'])if($('#'+id))$('#'+id).checked=false;
+  for(const id of ['scan-enable-zap','scan-enable-heuristic-fuzzing','scan-enable-extraction'])if($('#'+id))$('#'+id).checked=false;
+  extractionConfirmed=false;
 }
 /* ================= التوجيه ================= */
 function go(v){if(location.hash!=='#'+v){location.hash=v}else show(v)}
@@ -2265,8 +2285,16 @@ async function startScan(){
   const profile=['quick','full','deep'].includes($('#scan-profile').value)?$('#scan-profile').value:'full';
   const activeTestsConfirmed=profile!=='quick';
   if(activeTestsConfirmed&&!window.confirm(state.lang==='en'
-    ?'This profile runs bounded active security probes against the selected target. Probes may affect availability. It will not exploit vulnerabilities or extract data. Continue?'
-    :'يشغّل هذا النمط اختبارات أمنية نشطة ومحدودة على الهدف المحدد وقد تؤثر في توفره. لن يستغل ثغرات أو يستخرج بيانات. هل تريد المتابعة؟'))return;
+    ?'This profile runs bounded active security probes against the selected target. Probes may affect availability. Continue?'
+    :'يشغّل هذا النمط اختبارات أمنية نشطة ومحدودة على الهدف المحدد وقد تؤثر في توفره. هل تريد المتابعة؟'))return;
+  // Extra, separate authorization gate for real data extraction (Deep profile only).
+  extractionConfirmed=false;
+  if(profile==='deep'&&$('#scan-enable-extraction')?.checked===true){
+    extractionConfirmed=window.confirm(state.lang==='en'
+      ?'DATA EXTRACTION: if a SQL injection is confirmed, sqlmap will extract a small real sample (up to 3 rows) as proof. Only do this on a target you are explicitly authorized to extract data from. The action is logged. Continue?'
+      :'استخراج البيانات: عند تأكيد حقن SQL سيستخرج sqlmap عيّنة حقيقية محدودة (حتى 3 صفوف) كإثبات. نفّذ هذا فقط على هدف مخوّل لك صراحةً باستخراج بياناته. العملية مسجّلة في سجل التدقيق. هل تريد المتابعة؟');
+    if(!extractionConfirmed)return;
+  }
   state.scanning=true;
   const btn=$('#btn-scan');btn.disabled=true;btn.style.opacity=.6;
   $('#btn-scan-cancel').classList.remove('hidden');$('#btn-scan-cancel').disabled=false;
@@ -2573,6 +2601,7 @@ function openFinding(id){
     <div><h4 class="font-bold text-amber-300 mb-2">🔬 ${t('fm_ev')}</h4>
       <div class="term rounded-xl p-4">${f.ev.map(l=>`<div class="ln ${l.startsWith('HTTP')||l.startsWith('GET')||l.startsWith('POST')?'cmd':'bad'}">${esc(l)}</div>`).join('')}</div></div>
     ${evidenceDetailMarkup(f)}
+    ${extractedDataMarkup(f)}
     <div><h4 class="font-bold text-emerald-300 mb-2">🛠 ${t('fm_fix')}</h4>
       <ol class="list-decimal ps-6 space-y-2 text-sm text-slate-300">${localizedFindingText(f,'fix').map(s=>`<li class="leading-7">${esc(s)}</li>`).join('')}</ol></div>
     <div><h4 class="font-bold text-white mb-2">💻 ${t('fm_code')}</h4>
@@ -2583,6 +2612,32 @@ function openFinding(id){
   $('#fmodal').classList.remove('hidden');document.body.style.overflow='hidden';
 }
 function closeModal(){$('#fmodal').classList.add('hidden');state.openFindingId=null;document.body.style.overflow=''}
+/* Bounded SQL extraction proof, rendered as a NON-COPYABLE panel. Honest limitation: this
+   is a visual deterrent only — it blocks selection/copy/right-click, but a screenshot or
+   devtools can still capture what is already on screen. */
+function extractedDataMarkup(f){
+  const d=f.extractedData;if(!d||typeof d!=='object')return '';
+  const en=state.lang==='en';
+  const chip=(label,value)=>value?`<span class="rounded-lg bg-black/30 px-2.5 py-1 text-[11px] text-slate-300"><b class="text-amber-200">${esc(label)}:</b> ${esc(String(value).slice(0,200))}</span>`:'';
+  const list=(label,arr)=>Array.isArray(arr)&&arr.length?`<div class="text-[11px] text-slate-400 mt-1"><b class="text-amber-200">${esc(label)}:</b> ${arr.slice(0,20).map(x=>esc(String(x).slice(0,80))).join('، ')}</div>`:'';
+  let table='';
+  if(d.dump&&Array.isArray(d.dump.columns)&&Array.isArray(d.dump.rows)){
+    const head=d.dump.columns.map(c=>`<th class="border border-amber-400/20 px-2 py-1 text-start text-amber-200">${esc(String(c).slice(0,60))}</th>`).join('');
+    const body=d.dump.rows.map(r=>`<tr>${(Array.isArray(r)?r:[]).map(c=>`<td class="border border-white/10 px-2 py-1 align-top">${esc(String(c).slice(0,120))}</td>`).join('')}</tr>`).join('');
+    table=`<div class="mt-2 text-[11px] text-slate-400">${en?'Sample rows from':'عيّنة صفوف من'} <b class="text-white">${esc(String(d.dump.table||'').slice(0,80))}</b> (${d.dump.rows.length}):</div>
+      <div class="overflow-x-auto mt-1"><table class="min-w-full text-[11px] border-collapse">${head?`<tr>${head}</tr>`:''}${body}</table></div>`;
+  }
+  return `<div><h4 class="font-bold text-amber-300 mb-2">🗄️ ${en?'Extracted data — proof (bounded)':'بيانات مستخرجة — إثبات (محدود)'}</h4>
+    <div class="rounded-xl border border-amber-400/30 bg-amber-400/5 p-4 no-copy" oncontextmenu="return false">
+      <div class="flex flex-wrap gap-2">${chip(en?'DBMS':'نوع القاعدة',d.dbms)}${chip(en?'Current DB':'القاعدة الحالية',d.currentDb)}</div>
+      ${list(en?'Databases':'قواعد البيانات',d.databases)}
+      ${list(en?'Tables':'الجداول',d.tables)}
+      ${table}
+      <p class="mt-3 text-[11px] leading-5 text-amber-200/80">${en
+        ?'Real, bounded extraction confirming the injection (max 3 rows). Display is copy-protected as a deterrent only — screenshots remain possible. The action was recorded in the audit log.'
+        :'استخراج حقيقي محدود يؤكّد الحقن (حتى 3 صفوف). العرض محمي من النسخ كرادع فقط — لقطة الشاشة تبقى ممكنة. سُجّلت العملية في سجل التدقيق.'}</p>
+    </div></div>`;
+}
 
 /* ================= خطة التحقق اليدوي ================= */
 /* Copy-ready, non-destructive verification command (bash / Kali) for one finding.
@@ -3213,8 +3268,16 @@ function buildAiScanContext(){
   for(const [index,f] of open.entries()){
     const where=f.ep&&f.ep!=='-'?f.ep:(f.file&&f.file!=='remote'?`${f.file}:${f.line||0}`:'-');
     const evidence=(f.ev||[]).slice(0,3).map(item=>clip(item,240)).filter(Boolean).join(' | ');
+    let extracted='';
+    if(f.extractedData){
+      const d=f.extractedData;
+      const parts=[d.dbms&&`DBMS ${d.dbms}`,d.currentDb&&`currentDB ${d.currentDb}`,
+        d.tables?.length&&`tables: ${d.tables.slice(0,15).join(',')}`,
+        d.dump&&`dumped ${d.dump.rows.length} row(s) of ${d.dump.table} [cols: ${d.dump.columns.join(',')}]`].filter(Boolean);
+      if(parts.length)extracted=`\n   EXTRACTED (bounded proof): ${clip(parts.join(' | '),600)}`;
+    }
     const entry=`${index+1}. [${String(f.sev).toUpperCase()}] ${clip(f.title,200)} | ${clip(f.cwe||'CWE-Unknown',20)} | CVSS ${clip(f.cvss??0,5)} | at: ${clip(where,300)}`+
-      `${f.param&&f.param!=='-'?` | param: ${clip(f.param,80)}`:''}${f.source?` | source: ${clip(f.source,60)}`:''}${evidence?`\n   evidence: ${evidence}`:''}`;
+      `${f.param&&f.param!=='-'?` | param: ${clip(f.param,80)}`:''}${f.source?` | source: ${clip(f.source,60)}`:''}${evidence?`\n   evidence: ${evidence}`:''}${extracted}`;
     if(text.length+entry.length>10500){text+=`\n… ${open.length-index} more finding(s) omitted for length`;break}
     text+='\n'+entry;
   }

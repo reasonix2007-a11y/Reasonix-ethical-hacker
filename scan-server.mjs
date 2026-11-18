@@ -185,6 +185,9 @@ function normalizeScanOptions(value = {}) {
     enableSqlmap: value?.enableSqlmap === true,
     enableZap: value?.enableZap === true,
     enableHeuristicFuzzing: value?.enableHeuristicFuzzing === true,
+    // Real bounded SQL data extraction as proof — Deep profile only, after an explicit,
+    // separate authorization confirmation from the operator. Never on anonymous quick scans.
+    confirmExtraction: value?.confirmExtraction === true,
     activeTestsConfirmed: value?.activeTestsConfirmed === true,
     observedStatusCounts: { 401: 0, 403: 0, 429: 0 },
     ...(proxy ? { httpAgent: new HttpProxyAgent(proxy), httpsAgent: new HttpsProxyAgent(proxy) } : {}),
@@ -2104,6 +2107,15 @@ async function handleScannerRequest(rq, rs) {
           result.audit = 'سجل تدقيق مشفر ومترابط ببصمات HMAC؛ ليس تخزيناً WORM، ويظل حذف الملف من مسؤوليات مشغل الخادم.';
           await auditLog({ action: 'scan-executed', owner, tenantId: identity.tenantId, target, ip: clientIp,
             scanId: id, findings: result.findings.length, scopeEnforced: true, consentId: consent.consentId });
+          // Record a distinct, stronger audit entry whenever real data extraction occurred.
+          const extraction = (result.tools || []).find(tool => tool.id === 'sqlmap-extract' && tool.extractionPerformed);
+          if (extraction) {
+            const proof = result.findings.find(finding => finding.k === 'sql-data-extraction-proof');
+            await auditLog({ action: 'sql-data-extraction-proof', owner, tenantId: identity.tenantId, target, ip: clientIp,
+              scanId: id, consentId: consent.consentId, scopeEnforced: true,
+              dbms: proof?.extractedData?.dbms || '', currentDb: proof?.extractedData?.currentDb || '',
+              dumpedTable: proof?.extractedData?.dump?.table || '', dumpedRows: proof?.extractedData?.dump?.rows?.length || 0 }).catch(auditError => console.error('extraction audit failed:', auditError.message));
+          }
           job.result = result;
           job.status = 'completed';
           job.finishedAt = Date.now();
@@ -2760,7 +2772,7 @@ const TOOL_DEFS = [
     note: 'OWASP ZAP local API — opt-in same-origin spider and passive scan only; active scan is not run.' },
   { id: 'heuristic-fuzzer', bin: 'reasonix-heuristic-fuzzer', timeout: 30000, args: () => [],
     note: 'Opt-in only in Deep profile: sequential benign GET probes; stops on 401, 403, 429, or 5xx and never attempts bypass or extraction.' },
-  { id: 'nuclei', bin: 'nuclei', timeout: 600000, args: t => ['-u', target(t), '-silent', '-jsonl', '-omit-raw', '-severity', 'low,medium,high,critical', '-rate-limit', '25', '-no-interactsh', '-nc'],
+  { id: 'nuclei', bin: 'nuclei', timeout: 240000, args: t => ['-u', target(t), '-silent', '-jsonl', '-omit-raw', '-severity', 'low,medium,high,critical', '-rate-limit', '40', '-c', '40', '-no-interactsh', '-nc'],
     note: 'فحص القوالب للثغرات' },
   { id: 'whatweb', bin: 'whatweb', timeout: 90000, args: t => ['--no-errors', '-q', target(t)],
     note: 'بصمة التقنيات' },
@@ -2791,6 +2803,8 @@ const TOOL_DEFS = [
     note: 'Passive subdomain discovery.' },
   { id: 'wapiti', bin: 'wapiti', timeout: 90000, args: t => ['-u', target(t), '--scope', 'url', '-m', 'csrf,ssl,wapp,methods', '--flush-session', '--max-links-per-page', '10', '--max-files-per-dir', '10', '--depth', '1', '--tasks', '2', '--verify-ssl', '1', '--no-bugreport', '-v', '0'],
     note: 'فحص Wapiti محدود للنطاق المقدم؛ وحدات CSRF/TLS/البصمة/HTTP methods فقط' },
+  { id: 'dalfox', bin: 'dalfox', timeout: 180000, args: t => ['url', target(t), '--format', 'json', '--silence', '--no-spinner', '--skip-mining-dom', '--worker', '10', '--timeout', '10'],
+    note: 'فحص XSS الحقيقي — يرصد الانعكاس ويؤكّد التنفيذ على المعاملات.' },
 ];
 
 /* الأدوات التي طلبها المستخدم. ما لا ينطبق على URL لا يُشغّل ولا يُسجّل كنتيجة فحص. */
@@ -3054,9 +3068,15 @@ const TOOL_TIMEOUT_SCALE = (() => {
   const value = Number(raw);
   return raw && Number.isFinite(value) && value >= 0 ? value : 1;
 })();
+// Per-tool runtime policy. The Deep profile is exhaustive: tools run to completion with no
+// cap so nothing is cut short (findings still stream per tool, and the owner can cancel the
+// job at any time). Quick/Full keep a sane per-tool ceiling so routine scans stay snappy.
+// REASONIX_TOOL_TIMEOUT_SCALE=0 removes all caps; a larger value widens them.
+const TOOL_TIMEOUT_MAX_MS = 600_000;
 function toolTimeoutFor(def, profile) {
-  if (!TOOL_TIMEOUT_SCALE) return 0;
-  return Math.round((def.timeout || 300000) * TOOL_TIMEOUT_SCALE * (profile === 'deep' ? 2 : 1));
+  if (!TOOL_TIMEOUT_SCALE || profile === 'deep') return 0;
+  const requested = (def.timeout || 300000) * TOOL_TIMEOUT_SCALE;
+  return Math.round(Math.min(requested, TOOL_TIMEOUT_MAX_MS * TOOL_TIMEOUT_SCALE));
 }
 function existingDirEnv(name, dir) {
   try { return fsSync.statSync(dir).isDirectory() ? { [name]: dir } : {}; } catch { return {}; }
@@ -3497,6 +3517,153 @@ export function parseSqlmapCliFindings(stdout, targetUrl) {
         'Confirmed techniques: none (Boolean/Error/Union بالحدود المسموحة)', 'لم يُستخرج أي محتوى من قاعدة البيانات.'] });
   }
   return { findings, confirmed: injectable.length, heuristic: heuristics.length };
+}
+
+/* Parse the structured parts of sqlmap stdout: the DBMS banner, the available-databases
+   list, the current database, a table listing, and a dumped table (headers + rows). Used
+   only for the bounded extraction-proof stage; never run on anonymous scans. */
+function parseSqlmapAsciiTable(lines, startIndex) {
+  const rows = [];
+  for (let i = startIndex; i < lines.length; i++) {
+    if (/^\s*\+[-+]+\+\s*$/.test(lines[i])) continue;      // +----+ border
+    const match = lines[i].match(/^\s*\|(.*)\|\s*$/);        // | a | b |
+    if (!match) { if (rows.length) break; else continue; }
+    rows.push(match[1].split('|').map(cell => cell.trim()));
+  }
+  return rows;
+}
+export function parseSqlmapDump(stdout) {
+  const text = String(stdout || '');
+  const lines = text.split(/\r?\n/u);
+  const result = { dbms: '', databases: [], currentDb: '', tables: [], dump: null };
+  const dbms = text.match(/back-end DBMS:\s*([^\r\n]+)/i);
+  if (dbms) result.dbms = dbms[1].trim().slice(0, 80);
+  // sqlmap prints the current DB either quoted ('db') or bare, depending on the DBMS.
+  const currentDb = text.match(/current database:\s*(?:'([^']{1,120})'|([^\s'][^\r\n]{0,119}))/i);
+  if (currentDb) result.currentDb = (currentDb[1] || currentDb[2] || '').trim();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/available databases \[\d+\]/i.test(line)) {
+      for (let j = i + 1; j < lines.length; j++) {
+        const db = lines[j].match(/^\s*\[\*\]\s*(.+?)\s*$/);
+        if (db) result.databases.push(db[1].slice(0, 120)); else if (lines[j].trim()) break;
+      }
+    }
+    // Table listing: "[N tables]" followed by a single-column ASCII table of names.
+    if (/\[\d+ tables?\]/i.test(line)) {
+      const rows = parseSqlmapAsciiTable(lines, i + 1);
+      for (const row of rows) if (row[0]) result.tables.push(row[0].slice(0, 120));
+    }
+    // Dumped table: "Table: <name>" then "[N entr...]" then the ASCII data table.
+    const tableName = line.match(/^\s*Table:\s*(.+?)\s*$/i);
+    if (tableName) {
+      const entriesAt = lines.findIndex((l, idx) => idx > i && /\[\d+ entr/i.test(l));
+      if (entriesAt >= 0) {
+        const rows = parseSqlmapAsciiTable(lines, entriesAt + 1);
+        if (rows.length) result.dump = {
+          table: tableName[1].slice(0, 120),
+          columns: rows[0].map(c => c.slice(0, 80)),
+          rows: rows.slice(1, 4).map(r => r.map(c => c.slice(0, 120))),
+        };
+      }
+    }
+  }
+  result.tables = [...new Set(result.tables)];
+  result.databases = [...new Set(result.databases)];
+  return result;
+}
+const SQLMAP_INTERESTING_TABLE = /user|account|member|credential|login|admin|customer|password|auth|session|token/i;
+function pickExtractionTable(tables) {
+  return tables.find(name => SQLMAP_INTERESTING_TABLE.test(name)) || tables[0] || '';
+}
+export async function runSqlmapExtractionProof({ target, headers = {}, proxy = '', signal }) {
+  const sqlmap = await resolveSqlmapCommand();
+  if (!sqlmap) return { status: 'not-installed', note: 'sqlmap غير مثبت في بيئة التشغيل الحالية؛ لم يُنفّذ الاستخراج.', findings: [] };
+  const cap = TOOL_TIMEOUT_SCALE ? Math.round(600_000 * TOOL_TIMEOUT_SCALE) : 0;
+  const outDir = await fs.mkdtemp(path.join(os.tmpdir(), 'reasonix-extract-'));
+  const headerArgs = Object.entries(headers || {}).flatMap(([name, value]) => ['-H', `${name}: ${value}`]);
+  const proxyArgs = proxy ? ['--proxy', proxy] : [];
+  const base = ['-u', target, '--batch', '--level=1', '--risk=1', '--technique=BEU', '--threads=1', '-v', '0',
+    '--output-dir', outDir, ...headerArgs, ...proxyArgs];
+  const run = extra => execTool(sqlmap.bin, [...sqlmap.prefix, ...base, ...extra], { timeout: cap, signal });
+  const redactedCommand = redactScanSecrets(displayCommand(sqlmap.display, [...base, '--dump', '-T', '<table>', '--start', '1', '--stop', '3']));
+  try {
+    // 1) Confirm injection and enumerate databases/current-db/tables (fresh session).
+    const enumRun = await run(['--flush-session', '--current-db', '--dbs', '--tables']);
+    if (enumRun.killed) return { status: 'timeout', note: 'انتهت مهلة مرحلة الاستخراج قبل اكتمالها؛ استمر باقي الفحص.', findings: [] };
+    if (!parseSqlmapCliFindings(enumRun.stdout || '', target).confirmed)
+      return { status: 'not-applicable', note: 'لم يؤكد sqlmap حقناً قابلاً للاستغلال على هذا الهدف ضمن الحدود المسموحة؛ لم يُستخرج شيء.', findings: [] };
+    const meta = parseSqlmapDump(enumRun.stdout || '');
+    const table = pickExtractionTable(meta.tables);
+    // 2) Bounded proof dump: at most 3 rows of a single table (session reused → fast).
+    const dumpRun = await run([...(table ? ['-T', table] : []), '--dump', '--start', '1', '--stop', '3']);
+    const dump = parseSqlmapDump(dumpRun.stdout || '').dump;
+    const extractedData = {
+      dbms: meta.dbms, databases: meta.databases.slice(0, 20), currentDb: meta.currentDb,
+      tables: meta.tables.slice(0, 50), dump: dump || null,
+    };
+    const evidence = [
+      meta.dbms ? `DBMS: ${meta.dbms}` : 'DBMS: (غير محدد)',
+      meta.databases.length ? `قواعد البيانات (${meta.databases.length}): ${meta.databases.slice(0, 10).join(', ')}` : '',
+      meta.currentDb ? `قاعدة البيانات الحالية: ${meta.currentDb}` : '',
+      meta.tables.length ? `الجداول (${meta.tables.length}): ${meta.tables.slice(0, 15).join(', ')}` : '',
+      dump ? `عيّنة إثبات: ${dump.rows.length} صف من الجدول "${dump.table}" (${dump.columns.length} عمود) — محدودة عمداً.`
+        : 'تم تأكيد الحقن وتعداد البنية؛ لم تُستخرج صفوف بيانات في هذه المرحلة.',
+      'الاستخراج محدود (3 صفوف كحد أقصى) كإثبات على الخطورة فقط، وسُجّل في سجل التدقيق.',
+    ].filter(Boolean);
+    const finding = {
+      k: 'sql-data-extraction-proof', sev: 'critical', cwe: 'CWE-89', cvss: 9.8,
+      title: `إثبات استخراج بيانات عبر حقن SQL${extractedData.currentDb ? ` من "${extractedData.currentDb}"` : ''}`,
+      desc: 'أكّد sqlmap حقن SQL واستخرج عيّنة محدودة من البيانات الحقيقية كإثبات قاطع على الخطورة. هذا دليل مؤكد (ليس مجرد مؤشر). الاستخراج محدود عمداً بثلاثة صفوف ولم يُعدّل أي بيانات.',
+      fix: ['استخدم استعلامات معلمة (parameterized queries) أو ORM آمن، ولا تدمج مدخلات المستخدم في نص SQL إطلاقاً.',
+        'طبّق مبدأ أقل صلاحية لحساب قاعدة البيانات، وفعّل المراقبة وكشف أنماط الحقن (WAF/IDS).',
+        'عالج فوراً أي بيانات اعتماد ظهرت في العيّنة (تدوير كلمات المرور والمفاتيح).'],
+      ep: target.slice(0, 500), real: true, source: 'sqlmap (local CLI) — bounded extraction',
+      command: redactedCommand, evidence, extractedData, nonCopyable: true,
+    };
+    return { status: 'ok', note: `اكتمل الاستخراج: ${dump ? `${dump.rows.length} صف من "${dump.table}"` : 'تعداد البنية دون صفوف'}.`, findings: [finding] };
+  } finally {
+    await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/* dalfox JSON output → real reflected/verified XSS findings. Accepts a JSON array or JSONL. */
+export function parseDalfoxOutput(output, targetUrl) {
+  const text = String(output || '').trim();
+  if (!text) return [];
+  let items = [];
+  try { const parsed = JSON.parse(text); items = Array.isArray(parsed) ? parsed : [parsed]; }
+  catch {
+    for (const line of text.split(/\r?\n/u)) { try { const row = JSON.parse(line); if (row && typeof row === 'object') items.push(row); } catch {} }
+  }
+  const findings = [];
+  const seen = new Set();
+  for (const item of items) {
+    const type = String(item?.type || '').toUpperCase();
+    if (!['V', 'R', 'G'].includes(type)) continue;        // Verified / Reflected / Grep
+    const param = String(item?.param || '').replace(/[^a-zA-Z0-9_.\[\]-]/gu, '').slice(0, 100);
+    const payload = String(item?.data || item?.payload || '').slice(0, 300);
+    const key = `${type}|${param}|${payload.slice(0, 60)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const verified = type === 'V';
+    findings.push({
+      k: `dalfox-xss-${verified ? 'verified' : 'reflected'}-${param.toLowerCase() || 'param'}`,
+      sev: verified ? 'high' : 'medium', cwe: 'CWE-79',
+      cvss: verified ? 7.2 : 0,
+      title: `${verified ? 'XSS مؤكّدة' : 'انعكاس يحتمل XSS'}${param ? ` في المعامل "${param}"` : ''} (dalfox)`,
+      desc: verified
+        ? 'أكّد dalfox تنفيذ حمولة XSS على الهدف. تحقق يدوياً من السياق قبل اعتماد الإصلاح.'
+        : 'رصد dalfox انعكاس مدخل قد يسمح بـ XSS؛ يحتاج تحققاً يدوياً في المتصفح.',
+      fix: ['رمّز المخرجات حسب السياق (HTML/JS/Attribute) واستخدم CSP صارمة.', 'تحقق من المدخلات وارفض المحارف الخطرة.'],
+      ep: String(item?.data || targetUrl).slice(0, 500),
+      evidence: [`dalfox type: ${type}`, param ? `Parameter: ${param}` : '', payload ? `PoC: ${payload}` : '',
+        item?.cwe ? `CWE: ${item.cwe}` : '', item?.evidence ? `Evidence: ${String(item.evidence).slice(0, 200)}` : ''].filter(Boolean),
+      real: true, source: 'dalfox',
+    });
+    if (findings.length >= 50) break;
+  }
+  return findings;
 }
 
 export function parseFfufOutput(output, targetUrl) {
@@ -3952,7 +4119,7 @@ async function runToolSuite(targetUrl, onProgress, requestedProfile = 'full', se
   const scanOptions = currentScanOptions();
   const authEnabled = Object.keys(scanOptions.headers || {}).length > 0;
   const proxyEnabled = Boolean(scanOptions.proxy);
-  const authCapableTools = new Set(['nuclei', 'ffuf', 'httpx', 'sqlmap']);
+  const authCapableTools = new Set(['nuclei', 'ffuf', 'httpx', 'sqlmap', 'dalfox']);
   const results = [];
   const emit = event => { if (onProgress) onProgress({ ...event, at: Date.now() }); };
   // In production, external tools run only when the target resolves to public addresses.
@@ -4038,10 +4205,13 @@ async function runToolSuite(targetUrl, onProgress, requestedProfile = 'full', se
       extraEnv = existingDirEnv('NUCLEI_TEMPLATES_DIR', path.join(TOOLS_DIR, 'nuclei', 'nuclei-templates-main'));
       // Running every template cannot finish inside the runtime cap; focus on high-signal
       // template groups (exposed files/configs, misconfigurations, tech) and add CVEs in Deep.
+      // Deep runs the full high-signal corpus (CVEs + fuzzing included) with no time cap, so
+      // nothing is skipped; Full stays focused for speed. Override with REASONIX_NUCLEI_TEMPLATES.
       const templateGroups = profile === 'deep'
-        ? ['http/exposures/', 'http/misconfiguration/', 'http/cves/', 'http/vulnerabilities/']
+        ? ['http/exposures/', 'http/misconfiguration/', 'http/vulnerabilities/', 'http/cves/', 'http/fuzzing/', 'http/default-logins/', 'http/takeovers/']
         : ['http/exposures/', 'http/misconfiguration/'];
-      for (const group of templateGroups) args.push('-t', group);
+      const configured = String(process.env.REASONIX_NUCLEI_TEMPLATES || '').split(',').map(value => value.trim()).filter(Boolean);
+      for (const group of (configured.length ? configured : templateGroups)) args.push('-t', group);
       args.push('-duc');
       for (const [name, value] of Object.entries(scanOptions.headers || {})) args.push('-H', `${name}: ${value}`);
       if (scanOptions.proxy) args.push('-p', scanOptions.proxy);
@@ -4051,6 +4221,9 @@ async function runToolSuite(targetUrl, onProgress, requestedProfile = 'full', se
     } else if (def.id === 'httpx') {
       for (const [name, value] of Object.entries(scanOptions.headers || {})) args.push('-H', `${name}: ${value}`);
       if (scanOptions.proxy) args.push('-proxy', scanOptions.proxy);
+    } else if (def.id === 'dalfox') {
+      for (const [name, value] of Object.entries(scanOptions.headers || {})) args.push('-H', `${name}: ${value}`);
+      if (scanOptions.proxy) args.push('--proxy', scanOptions.proxy);
     } else if (def.id === 'theharvester') {
       extraEnv = { PYTHONPATH: path.join(TOOLS_DIR, 'security-tools', 'theharvester') };
     } else if (def.id === 'wapiti') {
@@ -4088,6 +4261,10 @@ async function runToolSuite(targetUrl, onProgress, requestedProfile = 'full', se
     if (def.id === 'nmap') {
       extraFindings = parseNmapXml(r.stdout, targetUrl);
       toolOutput = `Nmap XML: ${extraFindings.length} open-port service observation(s); these are inventory signals, not confirmed vulnerabilities.`;
+    }
+    if (def.id === 'dalfox') {
+      extraFindings = parseDalfoxOutput(r.stdout, targetUrl);
+      toolOutput = `dalfox: ${extraFindings.length} XSS finding(s) (verified or reflected); verify manually before remediation.`;
     }
     if (def.id === 'wapiti' && tempDir) {
       try {
@@ -4277,6 +4454,35 @@ async function runToolSuite(targetUrl, onProgress, requestedProfile = 'full', se
     pipeline.push(pipelineItem);
     emit({ type: 'tool', ...integrationResult });
     emit({ type: 'pipeline', ...pipelineItem });
+  }
+  // Bounded SQL data-extraction proof — Deep profile + explicit operator confirmation only.
+  if (scanOptions.confirmExtraction && profile === 'deep') {
+    const extractionTarget = pipelinePlan.sqlmapTargets[0] ||
+      (/\?[^?]*=/.test(scanOptions.targetUrl || targetUrl) ? (scanOptions.targetUrl || targetUrl) : null);
+    const startedAt = Date.now();
+    emit({ type: 'tool', id: 'sqlmap-extract', name: 'SQL data extraction (proof)', status: 'running', installed: true });
+    let proof;
+    if (!extractionTarget) {
+      proof = { status: 'not-applicable', note: 'استخراج البيانات يتطلب رابطاً يحتوي معاملات استعلام ضمن نفس الأصل؛ لم يُعثر على هدف مناسب.', findings: [] };
+    } else {
+      try {
+        proof = await runSqlmapExtractionProof({ target: extractionTarget, headers: scanOptions.headers, proxy: scanOptions.proxy, signal: currentScanSignal() });
+      } catch (error) {
+        if (currentScanSignal()?.aborted) throw error;
+        proof = { status: 'error', note: redactScanSecrets(String(error?.message || error)).slice(0, 500), findings: [] };
+      }
+    }
+    const extractResult = {
+      id: 'sqlmap-extract', name: 'SQL data extraction (proof)', category: 'website', installed: true,
+      status: proof.status, note: proof.note || '', output: proof.note || proof.output || '',
+      elapsed: Date.now() - startedAt, extractionPerformed: proof.status === 'ok',
+      ...(proof.findings?.length ? { findings: proof.findings } : {}),
+    };
+    results.push(extractResult);
+    pipeline.push({ id: 'sqlmap-extract', name: extractResult.name, status: proof.status,
+      inputs: extractionTarget ? [{ url: safeReportUrl(extractionTarget) }] : [], outputCount: proof.findings?.length || 0, note: extractResult.note });
+    emit({ type: 'tool', ...extractResult });
+    emit({ type: 'pipeline', ...pipeline[pipeline.length - 1] });
   }
   const catalog = await Promise.all(REQUESTED_TOOL_CATALOG.filter(([id]) => !TOOL_DEFS.some(def => def.id === id)).map(catalogToolStatus));
   throwIfScanAborted();
