@@ -14,6 +14,7 @@
 import zlib from 'node:zlib';
 import { Buffer } from 'node:buffer';
 import { createHash, createHmac } from 'node:crypto';
+import vm from 'node:vm';
 
 export const CTF_MAX_STEPS_DEFAULT = 14;
 export const CTF_MAX_STEPS_CAP = 24;
@@ -935,6 +936,42 @@ export function autoSolve({ data = '', file = null, flagFormat } = {}) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Script tool (reversing / custom-crypto category).                   */
+/* Runs model-written JavaScript in a locked-down vm context (no        */
+/* require/process/network/fs, bounded time) so the agent can REVERSE   */
+/* any custom check()/encode() function or do arbitrary math itself —   */
+/* the key to custom reversing & bespoke-crypto challenges. For a local,*/
+/* operator-run tool; vm is a scoping boundary, not a hostile sandbox.  */
+/* ------------------------------------------------------------------ */
+
+export function runScript({ code, data, flagFormat, timeoutMs = 5000 } = {}) {
+  if (!code || !String(code).trim()) throw new Error('لم يُعطَ كود لتنفيذه.');
+  const re = buildFlagRegex(flagFormat);
+  const logs = [];
+  const emit = (...a) => logs.push(a.map(x => (typeof x === 'string' ? x : (() => { try { return JSON.stringify(x); } catch { return String(x); } })())).join(' '));
+  const sandbox = {
+    Buffer, Uint8Array, Uint32Array, Int32Array, Array, Math, Number, String, Boolean,
+    JSON, Object, BigInt, parseInt, parseFloat, isNaN, isFinite, TextEncoder, TextDecoder,
+    data: data ?? '',
+    print: emit, output: emit, log: emit,
+    console: { log: emit, error: emit, warn: emit },
+  };
+  const context = vm.createContext(sandbox);
+  let result;
+  try {
+    result = vm.runInContext(String(code), context, { timeout: Math.min(Math.max(parseInt(timeoutMs, 10) || 5000, 100), 10_000), displayErrors: true });
+  } catch (err) {
+    const partial = logs.join('\n');
+    return { report: `خطأ أثناء تنفيذ السكربت: ${String(err?.message || err).slice(0, 300)}${partial ? `\nمخرجات قبل الخطأ:\n${partial.slice(0, 1000)}` : ''}`, evidence: partial };
+  }
+  let tail = '';
+  if (result !== undefined) { try { tail = typeof result === 'string' ? result : JSON.stringify(result); } catch { tail = String(result); } }
+  const out = [logs.join('\n'), tail].filter(Boolean).join('\n');
+  const hit = findFlag(out, re);
+  return { report: `مخرجات السكربت:\n${out.slice(0, OBS_TEXT_CAP) || '(لا مخرجات — تذكّر print(result))'}${hit ? `\n🏁 ${hit}` : ''}`, evidence: out };
+}
+
+/* ------------------------------------------------------------------ */
 /* HTTP tool (web category)                                            */
 /* ------------------------------------------------------------------ */
 
@@ -991,6 +1028,7 @@ export const CTF_SYSTEM_PROMPT = [
   '• {"thought":"...","action":"rsa","args":{...}} — بالإضافة للأساسي، يدعم: الجذر التكعيبي (e صغير)، المعامل المشترك (e2,c2)، العامل المشترك (n2)، وHåstad (n و c كمصفوفات/قوائم).',
   '• {"thought":"...","action":"jwt","args":{"token":"xxx.yyy.zzz","secrets":"(اختياري)"}} — يفك JWT، يقترح تزوير alg=none، ويخمّن سر HS256 الضعيف.',
   '• {"thought":"...","action":"hash","args":{"hash":"md5/sha1/sha256 hex","wordlist":"(اختياري)"}} — يحدّد نوع الهاش ويكسره بقاموس.',
+  '• {"thought":"...","action":"script","args":{"code":"...JavaScript..."}} — **ينفّذ كود JavaScript تكتبه أنت** في بيئة معزولة (بدون شبكة/ملفات، مهلة 5 ثوانٍ) ويعيد مخرجاته. استخدمه لعكس أي دالة check()/encode() مخصّصة أو لأي رياضيات/تحويل بايتات خاص بالتحدي. **مهم جداً: اكتب JavaScript فقط — ليس Python.** عمليات البت: `<<`, `>>`, `& 0xff`. اطبع النتيجة بـ `print(result)` وإلا لن تظهر. مثال عكس: اقرأ TARGET وK من نص التحدي، اعكس العمليات بايتاً بايتاً، ثم `print(String.fromCharCode(...bytes))`.',
   '• {"thought":"...","action":"analyze_file","args":{}} — يحلل الملف المرفوع (strings، magic bytes، ملفات مدمجة، بيانات ملحقة). استخدمه مرة إذا رُفع ملف.',
   '• {"thought":"...","action":"scan","args":{}} — يشغّل فاحص المنصة على الهدف (استطلاع + اكتشاف ثغرات) ويعيد ملخصاً. مفيد للبداية في تحديات الويب.',
   '• {"thought":"...","action":"search","args":{"pattern":"regex"}} — يبحث بتعبير نمطي داخل كل الأدلة المجمّعة حتى الآن.',
@@ -998,6 +1036,7 @@ export const CTF_SYSTEM_PROMPT = [
   '• {"thought":"...","action":"give_up","args":{"reason":"..."}} — إذا استحال التقدم، اشرح السبب بصدق وما جربته.',
   'قواعد صارمة: لا تختلق flag أبداً؛ يجب أن يأتي من أدلة حقيقية جمعتها الأدوات. إذا فشلت أداة، اقرأ الخطأ وجرّب مدخلاً مختلفاً. فكّر بمنهجية: استطلع، كوّن فرضية، اختبرها بأداة، لاحظ، كرّر.',
   'للتشفير: جرّب عدة مخططات بالتسلسل (base64 ثم hex ثم rot13…). للويب: جرّب حقن المعاملات، تجاوز المصادقة، IDOR، LFI، كشف المسارات. للملفات: حلّل أولاً ثم فك أي بيانات مدمجة.',
+  'للـReversing/التشفير المخصّص (دالة check()/encode() معطاة، أو عمليات بت/ضرب/XOR مخصّصة): لا تحسب يدوياً في رأسك — اكتب كود JavaScript يعكس العملية واستدعِ action "script". هذا أقوى أدواتك للتحديات غير القياسية.',
   'الطبقات المتعددة: كثير من تحديات التشفير مغلّفة بأكثر من طبقة. إذا أعطتك أداة decode نصاً مقروءاً لكنه ليس الـflag النهائي، لا تستسلم — مرّر هذا الناتج نفسه إلى decode مرة أخرى بمخطط آخر.',
   'تلميح مهم جداً: إذا كان الناتج المفكوك على شكل «بادئة{...}» (فيه أقواس {} مثل صيغة الـflag) لكن البادئة لا تطابق الصيغة المطلوبة، فالبادئة غالباً مُزاحة بشيفرة تبديل كلاسيكية. طبّق على هذا الناتج: rot13 أولاً، ثم جرّب rotn بكل قيم key من 1 إلى 25، ثم atbash — واحدة منها ستصحّح البادئة. مثال: «PGS{...}» هي «CTF{...}» بعد ROT13، و«synt{...}» هي «flag{...}» بعد ROT13.',
 ].join('\n');
@@ -1061,7 +1100,13 @@ async function runTool(action, args, ctx) {
       return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
     }
     case 'solve': case 'auto': {
+      // The model often tries to hand `solve` a reversing script — honour that.
+      if (args?.code) { const r = runScript({ ...args, data: args.data ?? ctx.autoText, flagFormat: ctx.flagRegex?.source }); return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence }; }
       const r = autoSolve({ data: args?.data ?? ctx.autoText ?? '', file: ctx.file, flagFormat: ctx.flagRegex?.source });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'script': case 'run': case 'exec': case 'js': {
+      const r = runScript({ ...args, data: args?.data ?? ctx.autoText, flagFormat: ctx.flagRegex?.source });
       return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
     }
     case 'xor': {
@@ -1351,6 +1396,17 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
     const r=autoSolve({ data: notes, flagFormat: 'CTF{...}' });
     truthy('autoSolve → full MT19937 + XOR', r.solved && r.flag==='CTF{full_auto_mt}');
   })();
+  // script tool: reverse a per-byte transform (×29 then XOR) to recover the flag.
+  (() => {
+    const pt='CTF{reversed}'; const K=[11,22,33,44,55,66,77,88,99,110,121,132,143];
+    const inv29=(()=>{for(let x=1;x<256;x++)if((29*x)&0xff)if((29*x)%256===1)return x;return 1;})();
+    const target=[...pt].map((ch,i)=>((ch.charCodeAt(0)*29)&0xff)^K[i]);
+    const code=`const T=${JSON.stringify(target)},K=${JSON.stringify(K)},inv=${inv29};`+
+      `const s=T.map((t,i)=>((t^K[i])*inv)&0xff);print(String.fromCharCode(...s));`;
+    truthy('script reverses ×29+XOR transform', runScript({ code, flagFormat:'CTF{...}' }).evidence.includes('CTF{reversed}'));
+  })();
+  // script sandbox: process/require are not reachable.
+  truthy('script sandbox blocks process', /خطأ|undefined/.test(runScript({ code:'print(typeof process)' }).report) || runScript({ code:'print(typeof process)' }).evidence.includes('undefined'));
 
   const r1 = buildFlagRegex('');
   truthy('default flag regex matches flag{..}', findFlag('here is flag{abc_123}!', r1) === 'flag{abc_123}');
