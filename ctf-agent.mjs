@@ -1092,10 +1092,21 @@ export function runScript({ code, data, flagFormat, timeoutMs = 5000 } = {}) {
   const re = buildFlagRegex(flagFormat);
   const logs = [];
   const emit = (...a) => logs.push(a.map(x => (typeof x === 'string' ? x : (() => { try { return JSON.stringify(x); } catch { return String(x); } })())).join(' '));
+  const hashHelper = algo => input => {
+    const buf = Buffer.isBuffer(input) ? input : (Array.isArray(input) ? Buffer.from(input) : Buffer.from(String(input)));
+    return [...createHash(algo).update(buf).digest()];
+  };
   const sandbox = {
     Buffer, Uint8Array, Uint32Array, Int32Array, Array, Math, Number, String, Boolean,
     JSON, Object, BigInt, parseInt, parseFloat, isNaN, isFinite, TextEncoder, TextDecoder,
     data: data ?? '',
+    // Common CTF helpers so model code can derive keys / convert bytes without require().
+    sha256: hashHelper('sha256'), sha1: hashHelper('sha1'), md5: hashHelper('md5'), sha512: hashHelper('sha512'),
+    hmac: (algo, key, msg) => [...createHmac(String(algo), Buffer.isBuffer(key) ? key : (Array.isArray(key) ? Buffer.from(key) : Buffer.from(String(key)))).update(Buffer.isBuffer(msg) ? msg : (Array.isArray(msg) ? Buffer.from(msg) : Buffer.from(String(msg)))).digest()],
+    bytesToHex: b => Buffer.from(b).toString('hex'),
+    hexToBytes: h => [...Buffer.from(String(h).replace(/[^0-9a-f]/gi, ''), 'hex')],
+    toBytes: s => [...Buffer.from(String(s))],
+    fromBytes: b => Buffer.from(b).toString('latin1'),
     print: emit, output: emit, log: emit,
     console: { log: emit, error: emit, warn: emit },
   };
@@ -1175,7 +1186,7 @@ export const CTF_SYSTEM_PROMPT = [
   '• {"thought":"...","action":"rsa","args":{...}} — بالإضافة للأساسي، يدعم: الجذر التكعيبي (e صغير)، المعامل المشترك (e2,c2)، العامل المشترك (n2)، وHåstad (n و c كمصفوفات/قوائم).',
   '• {"thought":"...","action":"jwt","args":{"token":"xxx.yyy.zzz","secrets":"(اختياري)"}} — يفك JWT، يقترح تزوير alg=none، ويخمّن سر HS256 الضعيف.',
   '• {"thought":"...","action":"hash","args":{"hash":"md5/sha1/sha256 hex","wordlist":"(اختياري)"}} — يحدّد نوع الهاش ويكسره بقاموس.',
-  '• {"thought":"...","action":"script","args":{"code":"...JavaScript..."}} — **ينفّذ كود JavaScript تكتبه أنت** في بيئة معزولة (بدون شبكة/ملفات، مهلة 5 ثوانٍ) ويعيد مخرجاته. استخدمه لعكس أي دالة check()/encode() مخصّصة أو لأي رياضيات/تحويل بايتات خاص بالتحدي. **مهم جداً: اكتب JavaScript فقط — ليس Python.** عمليات البت: `<<`, `>>`, `& 0xff`. اطبع النتيجة بـ `print(result)` وإلا لن تظهر. مثال عكس: اقرأ TARGET وK من نص التحدي، اعكس العمليات بايتاً بايتاً، ثم `print(String.fromCharCode(...bytes))`.',
+  '• {"thought":"...","action":"script","args":{"code":"...JavaScript..."}} — **ينفّذ كود JavaScript تكتبه أنت** في بيئة معزولة (بدون شبكة/ملفات، مهلة 5 ثوانٍ) ويعيد مخرجاته. استخدمه لعكس أي دالة check()/encode() مخصّصة أو لأي رياضيات/تحويل بايتات خاص بالتحدي. **مهم جداً: اكتب JavaScript فقط — ليس Python.** عمليات البت: `<<`, `>>`, `& 0xff`. اطبع النتيجة بـ `print(result)` وإلا لن تظهر. متاح لك مساعدات جاهزة: `sha256(x)`, `sha1(x)`, `md5(x)`, `sha512(x)`, `hmac(algo,key,msg)` (كلها تُرجع مصفوفة بايتات)، و`bytesToHex`, `hexToBytes`, `toBytes`, `fromBytes`. مثال عكس: اقرأ TARGET وأي مفتاح (حتى لو من sha256(SEED))، اعكس العمليات بايتاً بايتاً، ثم `print(fromBytes(bytes))`.',
   '• {"thought":"...","action":"analyze_file","args":{}} — يحلل الملف المرفوع (strings، magic bytes، ملفات مدمجة، بيانات ملحقة). استخدمه مرة إذا رُفع ملف.',
   '• {"thought":"...","action":"scan","args":{}} — يشغّل فاحص المنصة على الهدف (استطلاع + اكتشاف ثغرات) ويعيد ملخصاً. مفيد للبداية في تحديات الويب.',
   '• {"thought":"...","action":"search","args":{"pattern":"regex"}} — يبحث بتعبير نمطي داخل كل الأدلة المجمّعة حتى الآن.',
@@ -1579,6 +1590,21 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
   })();
   // script sandbox: process/require are not reachable.
   truthy('script sandbox blocks process', /خطأ|undefined/.test(runScript({ code:'print(typeof process)' }).report) || runScript({ code:'print(typeof process)' }).evidence.includes('undefined'));
+  // script tool solves a real reversing challenge using the sha256 helper (key from hash).
+  (() => {
+    const code = `
+      const P=[13,6,10,7,15,3,11,17,9,12,5,14,2,0,16,8,1,18,4];
+      const KEY=sha256('ctf-829chq');
+      const T=[196,115,55,214,59,0,199,128,248,99,209,14,133,222,14,62,70,77,154];
+      const n=P.length, ror=(x,k)=>{k%=8;return((x>>k)|(x<<(8-k)))&0xff;};
+      let inv=1; for(let i=1;i<256;i++) if((53*i)%256===1){inv=i;break;}
+      const z=new Array(n); for(let i=0;i<n;i++) z[n-1-i]=ror(T[i],(i%7)+1);
+      const y=z.map((v,i)=>v^KEY[i%32]); const x=new Array(n);
+      for(let i=0;i<n;i++) x[P[i]]=y[i];
+      const b=x.map(v=>(((v-11)&0xff)*inv)&0xff);
+      print(fromBytes(b));`;
+    truthy('script solves sha256-key reversing', runScript({ code, flagFormat:'CTF{...}' }).evidence.includes('CTF{rmb7vh3xqgkbrq}'));
+  })();
   // ECB detection: a repeated 16-byte block.
   (() => { const blk='00112233445566778899aabbccddeeff'; const r=ecbDetect({ dataHex: blk+blk+'0f0e0d0c0b0a09080706050403020100'+blk });
     truthy('ecbDetect flags repeated block', /ECB/.test(r.report)); })();
