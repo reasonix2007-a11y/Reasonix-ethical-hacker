@@ -18,6 +18,10 @@ import vm from 'node:vm';
 
 export const CTF_MAX_STEPS_DEFAULT = 14;
 export const CTF_MAX_STEPS_CAP = 24;
+// "Unlimited" mode still needs a hard ceiling + wall-clock + stagnation guards so a
+// stuck model can't loop forever (and burn a rate-limited key). These bound it.
+export const CTF_MAX_STEPS_HARD = 300;
+export const CTF_UNLIMITED_MS = 8 * 60_000;
 const HTTP_TIMEOUT_MS = 20_000;
 const HTTP_MAX_BODY = 200_000;          // bytes of a fetched body we keep
 const EVIDENCE_CAP = 400_000;           // total evidence kept for the honesty gate
@@ -1339,7 +1343,11 @@ async function runTool(action, args, ctx) {
  */
 export async function solveCtf(opts = {}) {
   const flagRegex = buildFlagRegex(opts.flagFormat);
-  const maxSteps = Math.min(Math.max(parseInt(opts.maxSteps, 10) || CTF_MAX_STEPS_DEFAULT, 1), CTF_MAX_STEPS_CAP);
+  const rawSteps = parseInt(opts.maxSteps, 10);
+  // Unlimited: run until a flag, a give-up, stagnation, or the wall-clock deadline.
+  const unlimited = opts.unlimited === true || rawSteps === 0;
+  const maxSteps = unlimited ? CTF_MAX_STEPS_HARD : Math.min(Math.max(rawSteps || CTF_MAX_STEPS_DEFAULT, 1), CTF_MAX_STEPS_CAP);
+  const deadline = unlimited ? Date.now() + (parseInt(opts.maxMs, 10) || CTF_UNLIMITED_MS) : Infinity;
   const file = Buffer.isBuffer(opts.file) ? opts.file : (opts.file ? Buffer.from(opts.file) : null);
   let evidencePool = '';
   // Full, untruncated challenge text for deterministic tools (the model only ever
@@ -1382,7 +1390,13 @@ export async function solveCtf(opts = {}) {
   }) }];
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const sigCounts = new Map();            // repeated-action detector
+  let lastEvidenceLen = evidencePool.length, noProgress = 0;
   for (let i = 0; i < maxSteps; i++) {
+    if (Date.now() > deadline) {
+      emit({ type: 'exhausted', message: `انتهت المهلة الزمنية (${Math.round((opts.maxMs || CTF_UNLIMITED_MS) / 60000)} دقيقة) دون flag مؤكد.` });
+      return { solved: false, flag: null, steps, reason: 'deadline' };
+    }
     let reply = await opts.callModel(messages);
     // Rate-limit resilience: a trial/free key (e.g. Cohere 20 req/min) returns a
     // 429. Back off and retry a few times instead of killing the whole job.
@@ -1446,11 +1460,26 @@ export async function solveCtf(opts = {}) {
       return { solved: true, flag: auto, steps, reason: 'auto-detected' };
     }
 
+    // Stagnation guards (mainly for unlimited mode): stop if the model keeps repeating
+    // the exact same action, or runs many steps adding no new evidence — looping
+    // forever would only burn a rate-limited key without getting closer to a flag.
+    const sig = `${name}:${JSON.stringify(args).slice(0, 300)}`;
+    sigCounts.set(sig, (sigCounts.get(sig) || 0) + 1);
+    if (evidencePool.length > lastEvidenceLen) { lastEvidenceLen = evidencePool.length; noProgress = 0; } else noProgress++;
+    if (sigCounts.get(sig) >= 5) {
+      emit({ type: 'exhausted', message: `توقّف: النموذج كرّر نفس الخطوة (${name}) دون تقدّم. جرّب أداة مختلفة أو مفتاح نموذج أقوى.` });
+      return { solved: false, flag: null, steps, reason: 'stuck-repeating' };
+    }
+    if (unlimited && noProgress >= 16) {
+      emit({ type: 'exhausted', message: 'توقّف: ١٦ خطوة دون أي دليل جديد — النموذج عالق. جرّب مفتاح نموذج أقوى أو أداة محدّدة.' });
+      return { solved: false, flag: null, steps, reason: 'stuck-no-progress' };
+    }
+
     messages.push({ role: 'assistant', content: JSON.stringify(action).slice(0, 1500) });
     messages.push({ role: 'user', content: `نتيجة الأداة (${name}):\n${String(result.observation).slice(0, OBS_TEXT_CAP)}\n\nأعِد خطوتك التالية ككائن JSON واحد فقط.` });
   }
 
-  emit({ type: 'exhausted', message: `انتهت الخطوات (${maxSteps}) دون flag مؤكد.` });
+  emit({ type: 'exhausted', message: unlimited ? `بلغ الحدّ الأقصى الصلب (${maxSteps} خطوة) دون flag مؤكد.` : `انتهت الخطوات (${maxSteps}) دون flag مؤكد.` });
   return { solved: false, flag: null, steps, reason: 'max-steps' };
 }
 

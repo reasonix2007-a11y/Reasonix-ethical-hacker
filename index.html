@@ -896,6 +896,10 @@ tailwind.config = {
           <div>
             <label class="block text-xs font-bold text-slate-400 mb-1"><span data-i18n="ctf_steps_l">حد الخطوات</span>: <span id="ctf-steps-val" class="text-cyan-300 font-bold">14</span></label>
             <input id="ctf-steps" type="range" min="4" max="24" value="14" class="w-full accent-cyan-400">
+            <label class="mt-2 flex items-center gap-2 text-xs font-bold text-slate-400 cursor-pointer">
+              <input id="ctf-unlimited" type="checkbox" class="accent-cyan-400">
+              <span data-i18n="ctf_unlimited_l">بدون حدّ — استمر حتى تجد الفلاج</span>
+            </label>
           </div>
         </div>
 
@@ -1266,7 +1270,7 @@ const I18N={
   ctf_title:'🚩 وكيل حل الـ CTF',ctf_subtitle:'REASONIX // CTF Solver Agent — أهداف مصرَّح بها فقط',
   ctf_desc:'وكيل يعمل بحلقة خطوة-بخطوة: يخطّط، يشغّل أداة حقيقية (طلب HTTP، فك ترميز/تشفير، تحليل ملف، فحص المنصة)، يلاحظ النتيجة، ويكرّر حتى يجد الـflag. بوابة صدق: لا يُعلن أي flag إلا إذا طابق الصيغة المطلوبة وظهر فعلاً داخل بيانات حقيقية جمعها — لا يخترع flag أبداً. قوي في Web / Crypto / Forensics؛ وفي Reversing/Pwn يقدّم تحليلاً ثابتاً فقط (بدون محاكاة). يتطلب مفتاح AI API من الإعدادات.',
   ctf_target_l:'الهدف (URL) — لتحديات الويب',ctf_format_l:'صيغة الـflag (اختياري)',ctf_notes_l:'نص/معطيات التحدي (اختياري) — الصق هنا السلسلة المشفّرة أو وصف التحدي',
-  ctf_file_l:'ملف التحدي (اختياري) — صورة/أرشيف/ثنائي للتحليل',ctf_steps_l:'حد الخطوات',ctf_run:'🚩 حلّ التحدي',ctf_stop:'إيقاف المتابعة',
+  ctf_file_l:'ملف التحدي (اختياري) — صورة/أرشيف/ثنائي للتحليل',ctf_steps_l:'حد الخطوات',ctf_unlimited_l:'بدون حدّ — استمر حتى تجد الفلاج',ctf_run:'🚩 حلّ التحدي',ctf_stop:'إيقاف المتابعة',
   ctf_flag_found:'🏁 تم العثور على الـflag (مؤكد من بيانات حقيقية):',ctf_copy:'نسخ',ctf_log_title:'سجل عمل الوكيل',
   ctf_log_empty:'لم يبدأ أي تحدٍّ بعد. املأ الحقول أعلاه واضغط «حلّ التحدي».',
   ctf_no_key:'أضف مفتاح AI API من الإعدادات أولاً لتشغيل وكيل الـCTF.',
@@ -1305,7 +1309,7 @@ const I18N={
   ctf_title:'🚩 CTF Solver Agent',ctf_subtitle:'REASONIX // CTF Solver Agent — authorized targets only',
   ctf_desc:'An agent that works in a step-by-step loop: it plans, runs a real tool (HTTP request, decode/decrypt, file analysis, platform scan), observes the result, and repeats until it finds the flag. Honesty gate: it never reports a flag unless it matches the required format AND literally appears in real data it collected — it never invents a flag. Strong at Web / Crypto / Forensics; for Reversing/Pwn it only does static analysis (no emulation). Requires an AI API key in Settings.',
   ctf_target_l:'Target (URL) — for web challenges',ctf_format_l:'Flag format (optional)',ctf_notes_l:'Challenge text/data (optional) — paste the encoded string or a description here',
-  ctf_file_l:'Challenge file (optional) — image/archive/binary to analyze',ctf_steps_l:'Step limit',ctf_run:'🚩 Solve challenge',ctf_stop:'Stop polling',
+  ctf_file_l:'Challenge file (optional) — image/archive/binary to analyze',ctf_steps_l:'Step limit',ctf_unlimited_l:'No limit — keep going until a flag is found',ctf_run:'🚩 Solve challenge',ctf_stop:'Stop polling',
   ctf_flag_found:'🏁 Flag found (verified from real data):',ctf_copy:'Copy',ctf_log_title:'Agent activity log',
   ctf_log_empty:'No challenge started yet. Fill the fields above and press “Solve challenge”.',
   ctf_no_key:'Add an AI API key in Settings first to run the CTF agent.',
@@ -3643,9 +3647,10 @@ async function startCtf(){
   const target=$('#ctf-target').value.trim();
   const notes=$('#ctf-notes').value.trim();
   if(!target&&!notes&&!ctfState.file){toast(t('ctf_need_input'),'warn');return;}
+  const unlimited=$('#ctf-unlimited')?.checked||false;
   const body={
     target,flagFormat:$('#ctf-format').value.trim(),notes,
-    maxSteps:Number($('#ctf-steps').value)||14,
+    maxSteps:Number($('#ctf-steps').value)||14,unlimited,
   };
   if(ctfState.file){body.fileBase64=ctfState.file;body.filename=ctfState.fileName;}
   ctfReset();
@@ -3663,7 +3668,7 @@ async function startCtf(){
     }
   }catch(e){ctfSetStatus('ctf_error',String(e?.message||e));ctfEndRun();return;}
   ctfState.jobId=started.jobId;
-  $('#ctf-meta').textContent=(started.provider||'')+' · '+(started.model||'')+' · ≤'+(started.maxSteps||body.maxSteps)+' '+(state.lang==='ar'?'خطوة':'steps');
+  $('#ctf-meta').textContent=(started.provider||'')+' · '+(started.model||'')+' · '+(started.unlimited?'∞ '+(state.lang==='ar'?'بدون حدّ':'unlimited'):'≤'+(started.maxSteps||body.maxSteps)+' '+(state.lang==='ar'?'خطوة':'steps'));
   ctfState.timer=setInterval(pollCtf,1600);
   pollCtf();
 }
@@ -3707,6 +3712,7 @@ $('#ctf-file')?.addEventListener('change',async event=>{
   catch{ctfState.file=null;if(info)info.textContent='';}
 });
 $('#ctf-steps')?.addEventListener('input',event=>{const v=$('#ctf-steps-val');if(v)v.textContent=event.target.value;});
+$('#ctf-unlimited')?.addEventListener('change',event=>{const s=$('#ctf-steps');if(s){s.disabled=event.target.checked;s.classList.toggle('opacity-40',event.target.checked);}const v=$('#ctf-steps-val');if(v)v.textContent=event.target.checked?'∞':$('#ctf-steps').value;});
 
 function handleAppAction(event){
   const element=event.target.closest?.('[data-action]');if(!element)return;

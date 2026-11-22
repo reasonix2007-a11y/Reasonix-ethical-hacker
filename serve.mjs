@@ -389,7 +389,8 @@ async function authRoute(req, res, pathname) {
     const target = String(input.target || '').trim().slice(0, 2000);
     const flagFormat = String(input.flagFormat || '').trim().slice(0, 200);
     const notes = String(input.notes || '').slice(0, 200_000);
-    const maxSteps = Math.min(Math.max(parseInt(input.maxSteps, 10) || CTF_MAX_STEPS_DEFAULT, 1), CTF_MAX_STEPS_CAP);
+    const unlimited = input.unlimited === true || parseInt(input.maxSteps, 10) === 0;
+    const maxSteps = unlimited ? 0 : Math.min(Math.max(parseInt(input.maxSteps, 10) || CTF_MAX_STEPS_DEFAULT, 1), CTF_MAX_STEPS_CAP);
     let file = null, filename = String(input.filename || 'upload').slice(0, 200);
     if (input.fileBase64) {
       try { file = Buffer.from(String(input.fileBase64), 'base64'); } catch { file = null; }
@@ -411,10 +412,10 @@ async function authRoute(req, res, pathname) {
     (async () => {
       try {
         const result = await solveCtf({
-          target, flagFormat, notes, file, filename, maxSteps,
+          target, flagFormat, notes, file, filename, maxSteps, unlimited,
           callModel: messages => aiProviderCall(provider, apiKey, CTF_SYSTEM_PROMPT, messages),
           scan: target ? (t => internalQuickScan(session.email, identityIp, t || target)) : null,
-          onStep: step => { if (job.steps.length < 200) job.steps.push({ ...step, at: Date.now() }); },
+          onStep: step => { if (job.steps.length < 600) job.steps.push({ ...step, at: Date.now() }); },
         });
         job.solved = result.solved; job.flag = result.flag; job.reason = result.reason;
         job.status = result.solved ? 'solved' : 'done';
@@ -425,7 +426,7 @@ async function authRoute(req, res, pathname) {
       } finally { job.finishedAt = Date.now(); }
     })();
 
-    return sendJson(res, 200, { jobId, provider, model: AI_MODELS[provider], maxSteps });
+    return sendJson(res, 200, { jobId, provider, model: AI_MODELS[provider], maxSteps, unlimited });
   }
   if (req.method === 'GET' && pathname === '/api/ai/ctf/status') {
     if (!session) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول.' });
