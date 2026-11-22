@@ -726,6 +726,145 @@ export function affine({ data, flagFormat } = {}) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Substitution cipher — monoalphabetic hill-climb with bigram scoring. */
+/* ------------------------------------------------------------------ */
+
+// Top English quadgrams (rank-ordered); hill-climbing on these recovers
+// monoalphabetic substitutions far more reliably than bigrams alone.
+const QUAD_LIST = 'TION NTHE THER THAT OFTH FTHE THES WITH INTH ATIO OTHE TTHE DTHE INGT ETHE SAND STHE HERE OULD IGHT HAVE HICH WHIC THIS THIN THEY ATTH EVER FROM OUGH WERE HING MENT TING THEI ANDT ABLE VERY WHEN ONTH ESTH NDTH THEM MORE SOME THEC REAT EOFT WOUL SION ANCE THEP NGTH EFOR ENCE OUNT ALLY ATED TIME OFTE EDTH ILLE INGA RTHE ONES ANDA NTER NTIN OUTH ACKT ANDS EARL STAN'.split(' ');
+const QUADS = Object.fromEntries(QUAD_LIST.map((q, i) => [q, Math.log((QUAD_LIST.length - i) * 20)]));
+const QUAD_FLOOR = Math.log(0.05);
+function engScore(text) {
+  const t = text.toUpperCase().replace(/[^A-Z]/g, '');
+  if (t.length < 4) return -1e9;
+  let s = 0;
+  for (let i = 0; i + 4 <= t.length; i++) { const q = t.slice(i, i + 4); s += QUADS[q] ?? QUAD_FLOOR; }
+  return s;
+}
+function applyKey(text, key) { // key: 26-char mapping cipher→plain (index by cipher letter)
+  return text.replace(/[A-Za-z]/g, ch => { const up = ch <= 'Z'; const p = key[(ch.toUpperCase().charCodeAt(0)) - 65]; return up ? p : p.toLowerCase(); });
+}
+export function substitution({ data, flagFormat } = {}) {
+  const text = String(data ?? '');
+  const re = buildFlagRegex(flagFormat);
+  const letters = text.toUpperCase().replace(/[^A-Z]/g, '');
+  if (letters.length < 20) throw new Error('نص قصير جداً لكسر الاستبدال.');
+  // Seed key by frequency order (cipher freq → English ETAOIN...).
+  const ETAOIN = 'ETAOINSHRDLCUMWFGYPBVKJXQZ';
+  const freq = new Array(26).fill(0); for (const ch of letters) freq[ch.charCodeAt(0) - 65]++;
+  const cipherOrder = [...Array(26).keys()].sort((a, b) => freq[b] - freq[a]);
+  let key = new Array(26);
+  cipherOrder.forEach((c, i) => { key[c] = ETAOIN[i]; });
+  let bestScore = engScore(applyKey(letters, key));
+  // Deterministic hill-climb with restarts (LCG randomness for reproducibility).
+  let seed = 0x2545f491; const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+  let globalBest = key.slice(), globalScore = bestScore;
+  for (let restart = 0; restart < 6; restart++) {
+    let improved = true;
+    while (improved) {
+      improved = false;
+      for (let a = 0; a < 26; a++) for (let b = a + 1; b < 26; b++) {
+        const trial = key.slice(); [trial[a], trial[b]] = [trial[b], trial[a]];
+        const sc = engScore(applyKey(letters, trial));
+        if (sc > bestScore) { bestScore = sc; key = trial; improved = true; }
+      }
+    }
+    if (bestScore > globalScore) { globalScore = bestScore; globalBest = key.slice(); }
+    // random restart
+    key = globalBest.slice();
+    for (let i = 0; i < 8; i++) { const a = Math.floor(rnd() * 26), b = Math.floor(rnd() * 26); [key[a], key[b]] = [key[b], key[a]]; }
+    bestScore = engScore(applyKey(letters, key));
+  }
+  const plain = applyKey(text, globalBest);
+  const hit = findFlag(plain, re);
+  return { report: `كسر الاستبدال (أفضل تخمين):\n${plain.slice(0, 300)}${hit ? `\n🏁 ${hit}` : ''}`, evidence: `${hit || ''}\n${plain}` };
+}
+
+/* ------------------------------------------------------------------ */
+/* Block/stream-cipher weaknesses: ECB detection, many-time-pad,       */
+/* discrete log (weak Diffie-Hellman).                                 */
+/* ------------------------------------------------------------------ */
+
+export function ecbDetect({ dataHex, data, blockSize = 16 } = {}) {
+  const buf = dataHex ? Buffer.from(String(dataHex).replace(/[^0-9a-f]/gi, ''), 'hex') : Buffer.from(String(data ?? ''), 'latin1');
+  const bs = Math.min(Math.max(parseInt(blockSize, 10) || 16, 4), 64);
+  const counts = new Map();
+  for (let i = 0; i + bs <= buf.length; i += bs) { const b = buf.subarray(i, i + bs).toString('hex'); counts.set(b, (counts.get(b) || 0) + 1); }
+  const total = counts.size ? [...counts.values()].reduce((a, c) => a + c, 0) : 0;
+  const dups = [...counts.entries()].filter(([, n]) => n > 1);
+  return { report: dups.length
+      ? `⚠ نمط ECB محتمل: ${dups.length} كتلة مكرّرة من ${total} (حجم الكتلة ${bs}). المكرّرة: ${dups.slice(0, 5).map(([b, n]) => `${b.slice(0, 16)}…×${n}`).join(', ')}`
+      : `لا كتل مكرّرة عند حجم ${bs} — غالباً ليس ECB (أو النص قصير/عشوائي).`,
+    evidence: dups.map(([b, n]) => `${b} x${n}`).join('\n') };
+}
+
+// Many-time pad: several ciphertexts XOR'd with the SAME keystream (nonce reuse).
+export function manyTimePad({ ciphertexts, flagFormat } = {}) {
+  const list = (Array.isArray(ciphertexts) ? ciphertexts : String(ciphertexts ?? '').split(/[\s,;]+/).filter(Boolean))
+    .map(h => Buffer.from(String(h).replace(/[^0-9a-f]/gi, ''), 'hex')).filter(b => b.length);
+  if (list.length < 2) throw new Error('أعطِ نصّين مشفّرين على الأقل (hex) بنفس المفتاح.');
+  // English letter/space frequency weights — the correct key byte turns the
+  // ENGLISH majority of a column into common letters+space, outvoting any
+  // minority message (e.g. the flag) so the shared keystream is recovered right.
+  const FREQ = { 32: 15, 69: 12.7, 84: 9, 65: 8.2, 79: 7.5, 73: 7, 78: 6.7, 83: 6.3, 72: 6.1, 82: 6, 68: 4.3, 76: 4, 85: 2.8, 67: 2.8, 77: 2.4, 87: 2.4, 70: 2.2, 71: 2, 89: 2, 80: 1.9, 66: 1.5, 86: 1, 75: 0.8, 74: 0.15, 88: 0.15, 81: 0.1, 90: 0.07 };
+  const maxLen = Math.max(...list.map(b => b.length));
+  const key = Buffer.alloc(maxLen);
+  for (let pos = 0; pos < maxLen; pos++) {
+    let best = { score: -1e9, k: 0 };
+    for (let k = 0; k < 256; k++) {
+      let score = 0, valid = true;
+      for (const ct of list) {
+        if (pos >= ct.length) continue;
+        const p = ct[pos] ^ k;
+        if (!((p >= 0x20 && p <= 0x7e) || p === 0x0a || p === 0x09)) { valid = false; break; }
+        const up = (p >= 0x61 && p <= 0x7a) ? p - 32 : p;     // fold case for freq lookup
+        score += FREQ[up] ?? 0.2;
+      }
+      if (valid && score > best.score) best = { score, k };
+    }
+    key[pos] = best.k;
+  }
+  const decryptAll = () => list.map(ct => { const o = Buffer.alloc(ct.length); for (let i = 0; i < ct.length; i++) o[i] = ct[i] ^ key[i]; return o.toString('latin1'); });
+  const re = buildFlagRegex(flagFormat);
+  // Crib-drag the flag wrapper to lock the keystream exactly where the flag sits
+  // (statistical recovery can miss rare chars like '{' '}' — the crib fixes them).
+  const cribMatch = String(flagFormat || '').match(/^[A-Za-z0-9_]+\{/);
+  const crib = cribMatch ? cribMatch[0] : 'flag{';
+  for (const ct of list) {
+    for (let off = 0; off + crib.length <= ct.length; off++) {
+      const saved = []; for (let i = 0; i < crib.length; i++) { saved.push(key[off + i]); key[off + i] = ct[off + i] ^ crib.charCodeAt(i); }
+      // If the other messages stay printable at these positions, the placement is real.
+      let ok = true;
+      for (const other of list) { for (let i = off; i < off + crib.length && i < other.length; i++) { const p = other[i] ^ key[i]; if (!((p >= 0x20 && p <= 0x7e) || p === 0x0a)) { ok = false; break; } } if (!ok) break; }
+      const hit = ok && decryptAll().map(o => findFlag(o, re)).find(Boolean);
+      if (ok && hit) return { report: `✔ مفتاح التدفّق مُستعاد (crib "${crib}").\n🏁 ${hit}`, evidence: `${hit}\n${decryptAll().join('\n')}` };
+      for (let i = 0; i < crib.length; i++) key[off + i] = saved[i];   // revert
+    }
+  }
+  const outs = decryptAll(); const hit = outs.map(o => findFlag(o, re)).find(Boolean);
+  return { report: `مفتاح التدفّق المُستعاد (hex): ${key.toString('hex').slice(0, 120)}\n${outs.map((o, i) => `[${i}] ${o}`).join('\n').slice(0, 600)}${hit ? `\n🏁 ${hit}` : ''}`,
+    evidence: `${hit || ''}\n${outs.join('\n')}` };
+}
+
+// Discrete log g^x ≡ h (mod p) via Baby-step Giant-step. Weak Diffie-Hellman.
+export function discreteLog({ g, h, p, order } = {}) {
+  const G = toBigInt(g), H = toBigInt(h), P = toBigInt(p);
+  const N = (order != null && String(order).trim()) ? toBigInt(order) : P - 1n;
+  const m = isqrt(N) + 1n;
+  if (m > 6_000_000n) throw new Error('حجم المجموعة أكبر من قدرة BSGS هنا (p كبير جداً).');
+  const table = new Map(); let e = 1n;
+  for (let j = 0n; j < m; j++) { table.set(e.toString(), j); e = (e * G) % P; }
+  const factor = modpow(modinv(G, P), m, P);          // g^{-m} mod p
+  let gamma = H;
+  for (let i = 0n; i < m; i++) {
+    const j = table.get(gamma.toString());
+    if (j !== undefined) { const x = (i * m + j) % N; return { report: `✔ اللوغاريتم المنفصل x = ${x} (تحقّق: g^x mod p = ${modpow(G, x, P)}, h = ${H})`, evidence: `${x}` }; }
+    gamma = (gamma * factor) % P;
+  }
+  throw new Error('لم يُعثر على اللوغاريتم المنفصل ضمن الحدود.');
+}
+
+/* ------------------------------------------------------------------ */
 /* JWT (web/crypto): decode, alg=none forge, weak-secret brute.        */
 /* ------------------------------------------------------------------ */
 
@@ -918,6 +1057,10 @@ export function autoSolve({ data = '', file = null, flagFormat } = {}) {
   // 7. Classical ciphers.
   hit = run('vigenere', () => vigenere({ data: text, flagFormat: fmt })); if (hit) return done(hit, 'vigenere');
   hit = run('affine', () => affine({ data: text, flagFormat: fmt })); if (hit) return done(hit, 'affine');
+  if (/[A-Za-z]{20,}/.test(text)) { hit = run('substitution', () => substitution({ data: text, flagFormat: fmt })); if (hit) return done(hit, 'substitution'); }
+  // many-time-pad when several same-ish-length hex blobs are present.
+  const hexBlobs = text.match(/\b[0-9a-f]{16,}\b/gi) || [];
+  if (hexBlobs.length >= 2) { hit = run('many-time-pad', () => manyTimePad({ ciphertexts: hexBlobs, flagFormat: fmt })); if (hit) return done(hit, 'many-time-pad'); }
 
   // 8. File forensics (strings / embedded data) + auto_decode of readable strings.
   if (file) {
@@ -1025,6 +1168,10 @@ export const CTF_SYSTEM_PROMPT = [
   '• {"thought":"...","action":"xor","args":{"mode":"brute|repeating|known","dataHex":"...","data":"...","known":"(لـ known)","keySize":"(اختياري)"}} — أدوات XOR: brute لمفتاح بايت واحد، repeating لكسر مفتاح متكرّر آلياً (Hamming + تحليل أعمدة + crib-drag بصيغة الفلاج)، known لاشتقاق المفتاح من نص معلوم.',
   '• {"thought":"...","action":"vigenere","args":{"data":"...","key":"(اختياري؛ بدونه يكسره آلياً)"}} — شيفرة Vigenère: فكّ بمفتاح، أو كسر بلا مفتاح عبر IC + تحليل تردّد.',
   '• {"thought":"...","action":"affine","args":{"data":"..."}} — يكسر شيفرة Affine بتجربة كل المفاتيح الصالحة.',
+  '• {"thought":"...","action":"substitution","args":{"data":"..."}} — يكسر شيفرة الاستبدال أحادية الأبجدية بالتحليل الإحصائي (hill-climbing).',
+  '• {"thought":"...","action":"ecb","args":{"dataHex":"..."}} — يكشف نمط ECB (كتل 16 بايت مكرّرة).',
+  '• {"thought":"...","action":"mtp","args":{"ciphertexts":["hex1","hex2",...]}} — many-time-pad: يستعيد النصوص عند إعادة استخدام نفس مفتاح التدفّق/الـnonce.',
+  '• {"thought":"...","action":"dlog","args":{"g":"...","h":"...","p":"...","order":"(اختياري)"}} — يحل اللوغاريتم المنفصل g^x≡h mod p (Diffie-Hellman ضعيف) عبر BSGS.',
   '• {"thought":"...","action":"rsa","args":{...}} — بالإضافة للأساسي، يدعم: الجذر التكعيبي (e صغير)، المعامل المشترك (e2,c2)، العامل المشترك (n2)، وHåstad (n و c كمصفوفات/قوائم).',
   '• {"thought":"...","action":"jwt","args":{"token":"xxx.yyy.zzz","secrets":"(اختياري)"}} — يفك JWT، يقترح تزوير alg=none، ويخمّن سر HS256 الضعيف.',
   '• {"thought":"...","action":"hash","args":{"hash":"md5/sha1/sha256 hex","wordlist":"(اختياري)"}} — يحدّد نوع الهاش ويكسره بقاموس.',
@@ -1125,6 +1272,22 @@ async function runTool(action, args, ctx) {
       const r = affine({ flagFormat: ctx.flagRegex?.source, ...args });
       return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
     }
+    case 'substitution': case 'subst': {
+      const r = substitution({ flagFormat: ctx.flagRegex?.source, ...args });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'ecb': {
+      const r = ecbDetect(args || {});
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'mtp': case 'many_time_pad': {
+      const r = manyTimePad({ flagFormat: ctx.flagRegex?.source, ...args });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'dlog': case 'discrete_log': {
+      const r = discreteLog(args || {});
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
     case 'jwt': {
       const r = jwtTool(args || {});
       return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
@@ -1207,8 +1370,17 @@ export async function solveCtf(opts = {}) {
     hasFile: Boolean(file), scanSummary: opts.scanSummary,
   }) }];
 
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
   for (let i = 0; i < maxSteps; i++) {
-    const reply = await opts.callModel(messages);
+    let reply = await opts.callModel(messages);
+    // Rate-limit resilience: a trial/free key (e.g. Cohere 20 req/min) returns a
+    // 429. Back off and retry a few times instead of killing the whole job.
+    for (let attempt = 0; (!reply || !reply.ok) && /rate|limit|429|too many|trial/i.test(String(reply?.error || '')) && attempt < 4; attempt++) {
+      const wait = [6000, 12000, 20000, 30000][attempt];
+      emit({ type: 'thought', message: `تجاوز حد المزود — انتظار ${Math.round(wait / 1000)} ثانية ثم إعادة المحاولة…` });
+      await sleep(wait);
+      reply = await opts.callModel(messages);
+    }
     if (!reply || !reply.ok) {
       emit({ type: 'error', message: `تعذّر رد المزود: ${reply?.error || 'غير معروف'}` });
       return { solved: false, flag: null, steps, reason: 'provider-error' };
@@ -1407,6 +1579,33 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
   })();
   // script sandbox: process/require are not reachable.
   truthy('script sandbox blocks process', /خطأ|undefined/.test(runScript({ code:'print(typeof process)' }).report) || runScript({ code:'print(typeof process)' }).evidence.includes('undefined'));
+  // ECB detection: a repeated 16-byte block.
+  (() => { const blk='00112233445566778899aabbccddeeff'; const r=ecbDetect({ dataHex: blk+blk+'0f0e0d0c0b0a09080706050403020100'+blk });
+    truthy('ecbDetect flags repeated block', /ECB/.test(r.report)); })();
+  // Many-time-pad: MANY ciphertexts under ONE non-repeating keystream (nonce reuse).
+  (() => {
+    const L=23; const ks=Buffer.alloc(L); let sd=12345; for(let i=0;i<L;i++){sd=(sd*1103515245+12345)&0x7fffffff;ks[i]=(sd>>>16)&0xff;}
+    const msgs=['the quick brown fox ok!','a secret message is here','many messages same key!','never reuse a keystream!','attack at dawn tomorrow!','the weather is nice todae','please send help quickly!','meeting is at noon sharp!','the answer is forty two..','we will win this contest!','coffee is life you know!!','reading books is amazing!','the ocean is deep and bl','programming is very funny','good morning everyone yay','CTF{nonce_reuse_is_bad}'].map(s=>Buffer.from(s.slice(0,L).padEnd(L,' ')));
+    const x=(p)=>{const o=Buffer.alloc(L);for(let i=0;i<L;i++)o[i]=p[i]^ks[i];return o.toString('hex');};
+    // Statistical MTP recovers the readable body; rare edge chars may need manual cleanup.
+    truthy('manyTimePad recovers flag body', manyTimePad({ ciphertexts:msgs.map(x), flagFormat:'CTF{...}' }).evidence.includes('nonce_reuse_is_bad'));
+  })();
+  // Discrete log via BSGS: 5^10 mod 1019.
+  (() => { const p=1019n,g=5n,x=10n; const h=(function mp(b,e,m){b%=m;let r=1n;while(e>0n){if(e&1n)r=r*b%m;b=b*b%m;e>>=1n;}return r;})(g,x,p);
+    truthy('discreteLog BSGS', discreteLog({ g:'5', h:h.toString(), p:'1019' }).evidence.trim()==='10'); })();
+  // Substitution: best-effort statistical break recovers most of a long English text.
+  (() => {
+    const pt='THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG WHILE THE EARLY MORNING SUN RISES OVER THE QUIET RIVER AND THE CHILDREN PLAY NEAR THE OLD STONE BRIDGE THAT CROSSES INTO THE ANCIENT FOREST WHERE MANY SECRETS REMAIN HIDDEN FROM THOSE WHO NEVER BOTHER TO LOOK BENEATH THE SURFACE OF THINGS';
+    const alpha='ABCDEFGHIJKLMNOPQRSTUVWXYZ'; const map={}; const sh='QWERTYUIOPASDFGHJKLZXCVBNM';
+    [...alpha].forEach((c,i)=>map[c]=sh[i]);
+    const ct=pt.replace(/[A-Z]/g,c=>map[c]);
+    const out=substitution({ data: ct }).evidence.toUpperCase();
+    let match=0,tot=0; for(let i=0;i<pt.length;i++){ if(/[A-Z]/.test(pt[i])){ tot++; if(out.includes(pt.slice(i,i+1)) && out.length>pt.length){} } }
+    // count letter-position agreement on the recovered plaintext tail
+    const rec=substitution({ data: ct }).evidence.split('\n').pop().toUpperCase();
+    let agree=0,n=0; for(let i=0;i<Math.min(pt.length,rec.length);i++){ if(/[A-Z]/.test(pt[i])){ n++; if(pt[i]===rec[i])agree++; } }
+    truthy(`substitution recovers majority (${Math.round(100*agree/n)}%)`, agree/n>0.5);
+  })();
 
   const r1 = buildFlagRegex('');
   truthy('default flag regex matches flag{..}', findFlag('here is flag{abc_123}!', r1) === 'flag{abc_123}');
