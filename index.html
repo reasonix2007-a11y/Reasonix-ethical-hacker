@@ -382,6 +382,7 @@ tailwind.config = {
       <a class="navlink" data-action="navigate" data-view="findings" data-i18n="nav_findings">الثغرات</a>
       <a class="navlink" data-action="navigate" data-view="report" data-i18n="nav_report">التقرير</a>
       <a class="navlink" data-action="navigate" data-view="assistant" data-i18n="nav_assistant">المساعد AI</a>
+      <a class="navlink" data-action="navigate" data-view="ctf" data-i18n="nav_ctf">وكيل CTF</a>
       <a class="navlink" data-action="navigate" data-view="settings" data-i18n="nav_settings">الإعدادات</a>
     </nav>
 
@@ -409,6 +410,7 @@ tailwind.config = {
     <a class="block py-2 font-bold text-slate-300" data-action="navigate" data-view="findings" data-i18n="nav_findings">الثغرات</a>
     <a class="block py-2 font-bold text-slate-300" data-action="navigate" data-view="report" data-i18n="nav_report">التقرير</a>
     <a class="block py-2 font-bold text-slate-300" data-action="navigate" data-view="assistant" data-i18n="nav_assistant">المساعد AI</a>
+    <a class="block py-2 font-bold text-slate-300" data-action="navigate" data-view="ctf" data-i18n="nav_ctf">وكيل CTF</a>
     <a class="block py-2 font-bold text-slate-300" data-action="navigate" data-view="settings" data-i18n="nav_settings">الإعدادات</a>
   </div>
 </header>
@@ -436,6 +438,9 @@ tailwind.config = {
       <a class="snav flex items-center gap-3 px-3 py-2.5 rounded-xl text-slate-400 hover:text-white hover:bg-neon-purple/10 transition" data-view="assistant" data-action="navigate">
         <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12" rx="3"/><path stroke-linecap="round" d="M9 11h.01M15 11h.01M9 15h6"/></svg>
         <span data-i18n="nav_assistant">المساعد AI</span></a>
+      <a class="snav flex items-center gap-3 px-3 py-2.5 rounded-xl text-slate-400 hover:text-white hover:bg-neon-purple/10 transition" data-view="ctf" data-action="navigate">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 17h6M17 14v6"/></svg>
+        <span data-i18n="nav_ctf">وكيل CTF</span></a>
       <a class="snav flex items-center gap-3 px-3 py-2.5 rounded-xl text-slate-400 hover:text-white hover:bg-neon-purple/10 transition" data-view="settings" data-action="navigate">
         <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path stroke-linecap="round" d="M12 2v3m0 14v3M2 12h3m14 0h3M4.9 4.9l2.1 2.1m10 10 2.1 2.1m0-14.2-2.1 2.1m-10 10-2.1 2.1"/></svg>
         <span data-i18n="nav_settings">الإعدادات</span></a>
@@ -856,6 +861,71 @@ tailwind.config = {
       </div>
     </section>
 
+    <!-- ============ وكيل CTF ============ -->
+    <section id="view-ctf" class="view hidden space-y-6">
+      <div>
+        <h1 class="text-3xl font-extrabold" data-i18n="ctf_title">🚩 وكيل حل الـ CTF</h1>
+        <p class="text-slate-500 mt-1 font-mono2 text-sm" data-i18n="ctf_subtitle">REASONIX // CTF Solver Agent — أهداف مصرَّح بها فقط</p>
+      </div>
+
+      <div class="glass rounded-2xl p-5 border border-cyan-400/15">
+        <p class="text-xs leading-7 text-slate-300" data-i18n="ctf_desc">وكيل يعمل بحلقة خطوة-بخطوة: يخطّط، يشغّل أداة حقيقية (طلب HTTP، فك ترميز/تشفير، تحليل ملف، فحص المنصة)، يلاحظ النتيجة، ويكرّر حتى يجد الـflag. <b>بوابة صدق:</b> لا يُعلن أي flag إلا إذا طابق الصيغة المطلوبة وظهر فعلاً داخل بيانات حقيقية جمعها — لا يخترع flag أبداً. قوي في Web / Crypto / Forensics؛ وفي Reversing/Pwn يقدّم تحليلاً ثابتاً فقط (بدون محاكاة). يتطلب مفتاح AI API من الإعدادات.</p>
+
+        <div class="grid md:grid-cols-2 gap-4 mt-4">
+          <div>
+            <label class="block text-xs font-bold text-slate-400 mb-1" data-i18n="ctf_target_l">الهدف (URL) — لتحديات الويب</label>
+            <input id="ctf-target" class="inp w-full px-4 py-2.5 text-sm" placeholder="https://ctf.example.com/challenge" dir="ltr">
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-400 mb-1" data-i18n="ctf_format_l">صيغة الـflag (اختياري)</label>
+            <input id="ctf-format" class="inp w-full px-4 py-2.5 text-sm" placeholder="flag{...}  أو  CTF{...}  أو  regex" dir="ltr">
+          </div>
+        </div>
+
+        <div class="mt-4">
+          <label class="block text-xs font-bold text-slate-400 mb-1" data-i18n="ctf_notes_l">نص/معطيات التحدي (اختياري) — الصق هنا السلسلة المشفّرة أو وصف التحدي</label>
+          <textarea id="ctf-notes" rows="4" class="inp w-full px-4 py-2.5 text-sm font-mono2" placeholder="مثال: ZmxhZ3t...  أو: التحدي يطلب تجاوز تسجيل الدخول في /admin"></textarea>
+        </div>
+
+        <div class="grid md:grid-cols-2 gap-4 mt-4 items-end">
+          <div>
+            <label class="block text-xs font-bold text-slate-400 mb-1" data-i18n="ctf_file_l">ملف التحدي (اختياري) — صورة/أرشيف/ثنائي للتحليل</label>
+            <input id="ctf-file" type="file" class="block w-full text-xs text-slate-400 file:me-3 file:rounded-lg file:border-0 file:bg-cyan-400/15 file:px-3 file:py-2 file:text-cyan-200 file:font-bold">
+            <div id="ctf-file-info" class="text-[11px] text-slate-500 mt-1"></div>
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-400 mb-1"><span data-i18n="ctf_steps_l">حد الخطوات</span>: <span id="ctf-steps-val" class="text-cyan-300 font-bold">14</span></label>
+            <input id="ctf-steps" type="range" min="4" max="24" value="14" class="w-full accent-cyan-400">
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-3 mt-5">
+          <button id="ctf-run" data-action="run-ctf" class="btn-primary font-bold px-6 py-2.5 rounded-lg" data-i18n="ctf_run">🚩 حلّ التحدي</button>
+          <button id="ctf-stop" data-action="stop-ctf" class="btn-ghost font-bold px-5 py-2.5 rounded-lg hidden" data-i18n="ctf_stop">إيقاف المتابعة</button>
+          <span id="ctf-status" class="text-xs font-mono2 text-slate-400"></span>
+        </div>
+      </div>
+
+      <div id="ctf-flag-box" class="hidden rounded-2xl border border-emerald-400/40 bg-emerald-400/[.07] p-5">
+        <div class="text-xs font-bold text-emerald-300 mb-1" data-i18n="ctf_flag_found">🏁 تم العثور على الـflag (مؤكد من بيانات حقيقية):</div>
+        <div class="flex items-center gap-3">
+          <code id="ctf-flag" class="text-emerald-200 text-lg font-mono2 break-all"></code>
+          <button data-action="copy-ctf-flag" class="btn-ghost text-[11px] px-3 py-1 rounded-md font-bold shrink-0" data-i18n="ctf_copy">نسخ</button>
+        </div>
+      </div>
+
+      <div class="glass rounded-2xl overflow-hidden">
+        <div class="term-head px-5 py-3 flex items-center gap-3 border-b border-cyan-400/20">
+          <div class="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse"></div>
+          <div class="font-bold text-sm font-mono2" data-i18n="ctf_log_title">سجل عمل الوكيل</div>
+          <span id="ctf-meta" class="ms-auto text-[11px] text-slate-500 font-mono2"></span>
+        </div>
+        <div id="ctf-log" class="p-5 space-y-3 max-h-[560px] overflow-y-auto text-sm">
+          <div class="text-slate-500 text-xs" data-i18n="ctf_log_empty">لم يبدأ أي تحدٍّ بعد. املأ الحقول أعلاه واضغط «حلّ التحدي».</div>
+        </div>
+      </div>
+    </section>
+
     <!-- ============ الإعدادات ============ -->
     <section id="view-settings" class="view hidden space-y-6">
       <div>
@@ -995,7 +1065,7 @@ async function initializeAuth(){
 }
 
 /* ================= الحالة ================= */
-const VIEWS=['overview','scanner','tools','findings','report','assistant','settings'];
+const VIEWS=['overview','scanner','tools','findings','report','assistant','ctf','settings'];
 let state={lang:'ar',view:'overview',scanning:false,current:null,history:[],baseline:null,aiHistory:[],chatTranscript:[],authPlanPrice:'',scanEtaKey:'sys_idle',scanEtaDetail:'',scanPhaseKey:'ph_idle',scanPhaseValues:{},scanButtonKey:'sc_start',scanCompletionFileName:'',scanCompletionBytes:0,artifactMessageKey:'file_upload_hint',artifactMessageRaw:'',artifactMessageClass:'mt-2 block min-h-5 text-xs text-slate-400',artifactDisplayedName:'',
   toolInventory:[],toolInventoryLoaded:false,toolAuthRequired:false,vulnerabilityKnowledge:[],scanSitesUsed:0,scanSiteLimit:4,settings:{matrix:true,anim:true,autoReport:false,defaultProfile:'full'},filters:{sev:'',type:'',q:''}};
 const LS='reasonix_v1';
@@ -1192,7 +1262,17 @@ async function restore(password){
 
 /* ================= الترجمة ================= */
 const I18N={
- ar:{nav_overview:'لوحة القيادة',nav_scanner:'الفاحص',nav_tools:'أدوات فحص',nav_findings:'الثغرات',nav_report:'التقرير',nav_assistant:'المساعد AI',nav_settings:'الإعدادات',
+ ar:{nav_overview:'لوحة القيادة',nav_scanner:'الفاحص',nav_tools:'أدوات فحص',nav_findings:'الثغرات',nav_report:'التقرير',nav_assistant:'المساعد AI',nav_ctf:'وكيل CTF',nav_settings:'الإعدادات',
+  ctf_title:'🚩 وكيل حل الـ CTF',ctf_subtitle:'REASONIX // CTF Solver Agent — أهداف مصرَّح بها فقط',
+  ctf_desc:'وكيل يعمل بحلقة خطوة-بخطوة: يخطّط، يشغّل أداة حقيقية (طلب HTTP، فك ترميز/تشفير، تحليل ملف، فحص المنصة)، يلاحظ النتيجة، ويكرّر حتى يجد الـflag. بوابة صدق: لا يُعلن أي flag إلا إذا طابق الصيغة المطلوبة وظهر فعلاً داخل بيانات حقيقية جمعها — لا يخترع flag أبداً. قوي في Web / Crypto / Forensics؛ وفي Reversing/Pwn يقدّم تحليلاً ثابتاً فقط (بدون محاكاة). يتطلب مفتاح AI API من الإعدادات.',
+  ctf_target_l:'الهدف (URL) — لتحديات الويب',ctf_format_l:'صيغة الـflag (اختياري)',ctf_notes_l:'نص/معطيات التحدي (اختياري) — الصق هنا السلسلة المشفّرة أو وصف التحدي',
+  ctf_file_l:'ملف التحدي (اختياري) — صورة/أرشيف/ثنائي للتحليل',ctf_steps_l:'حد الخطوات',ctf_run:'🚩 حلّ التحدي',ctf_stop:'إيقاف المتابعة',
+  ctf_flag_found:'🏁 تم العثور على الـflag (مؤكد من بيانات حقيقية):',ctf_copy:'نسخ',ctf_log_title:'سجل عمل الوكيل',
+  ctf_log_empty:'لم يبدأ أي تحدٍّ بعد. املأ الحقول أعلاه واضغط «حلّ التحدي».',
+  ctf_no_key:'أضف مفتاح AI API من الإعدادات أولاً لتشغيل وكيل الـCTF.',
+  ctf_need_input:'أدخل هدفاً (URL) أو ارفع ملفاً أو الصق نص التحدي أولاً.',
+  ctf_running:'الوكيل يعمل…',ctf_solved:'✅ حُلّ التحدي',ctf_done:'انتهى دون flag مؤكد',ctf_stopped:'أُوقفت المتابعة',ctf_error:'خطأ',
+  ctf_file_too_big:'الملف أكبر من 6MB؛ اختر ملفاً أصغر.',ctf_copied:'نُسخ الـflag ✓',
   auth_hero_title:'أمانك الرقمي',auth_hero_line2:'بصورة أوضح',auth_hero_sub:'ادخل إلى حسابك لمتابعة فحوصاتك وتقاريرك الأمنية.',auth_platform:'منصة Reasonix للأمن السيبراني',auth_login_tab:'تسجيل الدخول',auth_signup_tab:'إنشاء حساب',auth_email:'البريد الإلكتروني',auth_password:'كلمة المرور',auth_login_submit:'دخول إلى الفاحص',auth_name:'الاسم',auth_name_placeholder:'اسمك الكامل',auth_password_placeholder:'8 أحرف على الأقل',auth_plan:'خطة Reasonix Pro',auth_payment_note:'طريقة الدفع محفوظة كواجهة تجهيز فقط. لن يتم خصم أي مبلغ الآن.',auth_payment_placeholder:'بطاقة الدفع — ستتفعّل لاحقًا',auth_signup_submit:'إنشاء حساب تجريبي',auth_preview:'وضع المعاينة:',auth_preview_note:'الدفع غير مفعّل حاليًا. عند تفعيل بوابة الدفع، لن يُنشأ الحساب ولن يُفتح الفاحص قبل تأكيد العملية. سجل الفحوصات يُشفّر بكلمة مرورك؛ سجّل الدخول بعد إعادة تحميل الصفحة لفتحه.',boot_skip:'اضغط للتخطي',logout:'تسجيل الخروج',sidebar_api:'واجهة الفحص',sidebar_tools:'الأدوات المحلية',light_title:'الوضع الفاتح',
   sc_target_placeholder:'https://target-site.com أو 192.168.1.10',artifact_title:'فحص تطبيق أو ملف',artifact_sub:'اختر ملف التطبيق أو المشروع لبدء الفحص الأمني.',artifact_source:'ملفات المصدر',artifact_limit:'حتى 50 MB',artifact_drop:'اسحب الملف إلى هنا',artifact_browse:'أو انقر لاختيار ملف من جهازك',artifact_no_file:'لم يتم اختيار ملف',artifact_remove:'إزالة الملف المحدد',artifact_upload_hint:'ملف واحد · الحد الأقصى 50 ميغابايت',artifact_start:'ابدأ تحليل الملف',verify_txt_host:'اسم مضيف TXT',verify_file_url:'رابط ملف الإثبات',verify_button:'تحقق وابدأ الفحص',tools_sub:'كتالوج النظام الكامل وحالة كل أداة حسب بيئة التشغيل ونوع المهمة.',tools_search:'ابحث عن أداة…',tools_filter:'تصفية حسب الفئة',findings_search:'🔍 بحث...',scan_id:'معرّف الفحص',risk_score:'درجة المخاطر',assistant_placeholder:'اكتب سؤالك الأمني... مثال: كيف أمنع XSS؟',settings_sub:'إعدادات المنصة',
   sys_online:'النظام يعمل',ver:'الإصدار',ethics_note:'استخدم المنصة على أنظمة تملك تصريحاً رسمياً باختبارها فقط. الاختبار غير المصرّح به جريمة يعاقب عليها القانون.',
@@ -1221,7 +1301,17 @@ const I18N={
   fm_desc:'الوصف والأثر',fm_loc:'موقع الثغرة',fm_ev:'الأدلة (Evidence)',fm_fix:'خطوات المعالجة والتوصيات',fm_code:'الكود المقترح للإصلاح',
   fm_before:'الكود المصاب',fm_after:'الإصلاح المقترح — راجعه قبل التطبيق',fm_code_unavailable:'لم تُرجع الأداة شيفرة المصدر. أعد الفحص على ملفات المصدر أو المستودع لعرض المقطع الفعلي.',fm_fix_unavailable:'لا يتوفر تصحيح آلي موثوق لهذه النتيجة؛ اتبع خطوات المعالجة وراجع الكود يدويًا.',fm_ai:'تحليل Reasonix AI',fm_fixed:'✓ مُصلحة',fm_mark:'وضع علامة مُصلحة',fm_unmark:'إلغاء العلامة',fm_copy:'نسخ',
   btn_open:'فتح',empty:'فارغ'},
- en:{nav_overview:'Dashboard',nav_scanner:'Scanner',nav_tools:'PentTools',nav_findings:'Findings',nav_report:'Report',nav_assistant:'AI Assistant',nav_settings:'Settings',
+ en:{nav_overview:'Dashboard',nav_scanner:'Scanner',nav_tools:'PentTools',nav_findings:'Findings',nav_report:'Report',nav_assistant:'AI Assistant',nav_ctf:'CTF Agent',nav_settings:'Settings',
+  ctf_title:'🚩 CTF Solver Agent',ctf_subtitle:'REASONIX // CTF Solver Agent — authorized targets only',
+  ctf_desc:'An agent that works in a step-by-step loop: it plans, runs a real tool (HTTP request, decode/decrypt, file analysis, platform scan), observes the result, and repeats until it finds the flag. Honesty gate: it never reports a flag unless it matches the required format AND literally appears in real data it collected — it never invents a flag. Strong at Web / Crypto / Forensics; for Reversing/Pwn it only does static analysis (no emulation). Requires an AI API key in Settings.',
+  ctf_target_l:'Target (URL) — for web challenges',ctf_format_l:'Flag format (optional)',ctf_notes_l:'Challenge text/data (optional) — paste the encoded string or a description here',
+  ctf_file_l:'Challenge file (optional) — image/archive/binary to analyze',ctf_steps_l:'Step limit',ctf_run:'🚩 Solve challenge',ctf_stop:'Stop polling',
+  ctf_flag_found:'🏁 Flag found (verified from real data):',ctf_copy:'Copy',ctf_log_title:'Agent activity log',
+  ctf_log_empty:'No challenge started yet. Fill the fields above and press “Solve challenge”.',
+  ctf_no_key:'Add an AI API key in Settings first to run the CTF agent.',
+  ctf_need_input:'Enter a target (URL), upload a file, or paste the challenge text first.',
+  ctf_running:'Agent is working…',ctf_solved:'✅ Challenge solved',ctf_done:'Finished without a verified flag',ctf_stopped:'Polling stopped',ctf_error:'Error',
+  ctf_file_too_big:'File is larger than 6MB; choose a smaller file.',ctf_copied:'Flag copied ✓',
   auth_hero_title:'Your digital security',auth_hero_line2:'in clearer view',auth_hero_sub:'Sign in to manage your security scans and reports.',auth_platform:'Reasonix cybersecurity platform',auth_login_tab:'Sign in',auth_signup_tab:'Create account',auth_email:'Email address',auth_password:'Password',auth_login_submit:'Sign in to scanner',auth_name:'Name',auth_name_placeholder:'Your full name',auth_password_placeholder:'At least 8 characters',auth_plan:'Reasonix Pro plan',auth_payment_note:'Payment is shown as a preview only. No charge will be made.',auth_payment_placeholder:'Payment card — available later',auth_signup_submit:'Create demo account',auth_preview:'Preview mode:',auth_preview_note:'Payments are currently disabled. After a payment provider is enabled, an account and scanner access will require confirmed payment. Scan history is encrypted with your password; sign in again after reloading the page to open it.',boot_skip:'Click to skip',logout:'Sign out',sidebar_api:'Scan API',sidebar_tools:'Local tools',light_title:'Light mode',
   sc_target_placeholder:'https://target-site.com or 192.168.1.10',auth_scan_title:'Authenticated scanning (optional)',auth_scan_note:'Credentials are sent temporarily during the scan and are not saved in history or reports. Use a least-privileged test account and only scan an authorized target. User-Agent is not rotated to bypass blocks. Nuclei, ffuf, and HTTP probes support these options; unsupported tools are explicitly skipped with a reason.',auth_cookie:'Cookie header (optional)',auth_cookie_placeholder:'session=…',auth_header:'Authorization header value (optional)',auth_header_placeholder:'Bearer … or Basic …',auth_proxy:'Local HTTP proxy (optional)',auth_proxy_placeholder:'http://127.0.0.1:8080',auth_proxy_note:'Only a local proxy (such as Burp/ZAP) is allowed so credentials are not sent to a remote proxy. When enabled, only tools that declare proxy support run.',
   artifact_title:'Scan an app or file',artifact_sub:'Choose an application or project file to start a security scan.',artifact_source:'Source files',artifact_limit:'Up to 50 MB',artifact_drop:'Drop a file here',artifact_browse:'or click to choose a file from your device',artifact_no_file:'No file selected',artifact_remove:'Remove selected file',artifact_upload_hint:'One file · 50 MB maximum',artifact_start:'Analyze file',verify_txt_host:'TXT record name',verify_file_url:'Proof file URL',verify_button:'Verify and start scan',tools_sub:'Full system catalog with each tool’s status by runtime and task type.',tools_search:'Search tools…',tools_filter:'Filter by category',findings_search:'🔍 Search…',scan_id:'Scan ID',risk_score:'Risk score',assistant_placeholder:'Ask a security question… e.g. How do I prevent XSS?',settings_sub:'Platform settings',
@@ -2160,6 +2250,13 @@ async function runRealScan(target,onLine,profile='full',activeTestsConfirmed=fal
         throw new DOMException(t('scan_cancelled'),'AbortError');
       }
       const progress=new Map(),runningTools=new Map(),outputBuffers=new Map();let sequence=0;
+      // Progress is based on the tools that actually run (not the ~190-entry catalog, which
+      // resolves in one burst at the end) plus a gentle time creep so a long tool (nuclei in
+      // Deep) never looks frozen. The bar only moves forward.
+      const scanWallStart=Date.now();
+      const expectedSec={quick:90,full:360,deep:900}[profile]||360;
+      const activeStages={quick:14,full:30,deep:40}[profile]||30;
+      let renderedPercent=0;
       const flushToolOutput=(id,name,stream='stdout',flush=false)=>{
         const buffered=outputBuffers.get(id)||'';
         const normalized=buffered.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g,'').replace(/\r\n?/g,'\n');
@@ -2230,11 +2327,18 @@ async function runRealScan(target,onLine,profile='full',activeTestsConfirmed=fal
             onLine('[DONE] '+name+' — اكتمل ('+Math.round((event.elapsed||0)/1000)+'s)','ok');
             if(event.summary)onLine('    '+event.summary,'dim');
           }else if(event.status==='error'||event.status==='timeout')onLine('['+String(event.status).toUpperCase()+'] '+name+' — '+(event.error||'انتهت المهلة'),'bad');
-          const completed=[...progress.values()].filter(status=>['completed','ok','error','timeout','not-installed','not-applicable','not-run','disabled','blocked'].includes(status)).length;
-          const totalStages=state.toolInventory.length+22;
-          const percent=Math.min(95,Math.round(completed/Math.max(1,totalStages)*95));
+        }
+        // Update the bar every poll tick (not only per event) so the time creep keeps the bar
+        // moving even while a long, quiet tool (e.g. nuclei in Deep) is running.
+        {
+          const terminalStatuses=['completed','ok','error','timeout','not-installed','not-applicable','not-run','disabled','blocked'];
+          const completed=[...progress.values()].filter(status=>terminalStatuses.includes(status)).length;
+          const stageProgress=(completed+runningTools.size*0.5)/activeStages; // a running tool = half-done
+          const timeCreep=Math.min(0.92,(Date.now()-scanWallStart)/1000/expectedSec);
+          const percent=Math.min(96,Math.max(renderedPercent,Math.round(Math.max(stageProgress,timeCreep)*95)));
+          renderedPercent=percent;
           $('#scan-progress').style.width=percent+'%';$('#scan-pct').textContent=percent+'%';
-          setScanPhase('scan_phase_count',{done:completed,total:totalStages});
+          setScanPhase('scan_phase_count',{done:completed,total:Math.max(activeStages,completed)});
         }
         if(job.status==='completed'){data=job.result;break}
         if(job.status==='cancelled')throw new DOMException(t('scan_cancelled'),'AbortError');
@@ -3493,6 +3597,117 @@ async function boot(){
   toast(t('toast_welcome'),'info');
   sysBars();setInterval(sysBars,10000);
 }
+/* ================= وكيل CTF ================= */
+const ctfState={jobId:null,timer:null,rendered:0,file:null,fileName:''};
+function ctfSetStatus(key,extra){const el=$('#ctf-status');if(el)el.textContent=(key?t(key):'')+(extra?(' '+extra):'');}
+function ctfLog(){return $('#ctf-log');}
+function ctfAppendStep(step){
+  const log=ctfLog();if(!log)return;
+  if(ctfState.rendered===0)log.innerHTML='';
+  const map={
+    action:['border-cyan-400/25 bg-cyan-400/[.05]','🛠️'],
+    thought:['border-slate-500/25 bg-slate-500/[.06]','💭'],
+    flag:['border-emerald-400/40 bg-emerald-400/[.08]','🏁'],
+    rejected:['border-amber-400/35 bg-amber-400/[.08]','⛔'],
+    give_up:['border-rose-400/30 bg-rose-400/[.06]','🏳️'],
+    error:['border-rose-500/40 bg-rose-500/[.08]','❌'],
+    exhausted:['border-slate-500/30 bg-slate-500/[.06]','⏹️'],
+  };
+  const [cls,icon]=map[step.type]||['border-slate-500/20','•'];
+  const card=document.createElement('div');
+  card.className='rounded-xl border px-4 py-3 '+cls;
+  let head=step.type==='action'?('<span class="font-mono2 text-cyan-300 font-bold">'+esc(step.action)+'</span>'+(step.args&&Object.keys(step.args).length?' <span class="text-[11px] text-slate-500 font-mono2">'+esc(JSON.stringify(step.args).slice(0,160))+'</span>':'')):'';
+  let bodyHtml='';
+  if(step.thought)bodyHtml+='<div class="text-[12px] text-slate-400 italic mb-1">'+esc(String(step.thought).slice(0,400))+'</div>';
+  if(step.observation)bodyHtml+='<pre class="text-[11.5px] text-slate-300 whitespace-pre-wrap break-words max-h-52 overflow-y-auto font-mono2 mt-1">'+esc(String(step.observation).slice(0,2500))+'</pre>';
+  if(step.message&&step.type!=='action')bodyHtml+='<div class="text-[13px] '+(step.type==='flag'?'text-emerald-200 font-bold font-mono2 break-all':'text-slate-200')+'">'+esc(String(step.message).slice(0,600))+'</div>';
+  card.innerHTML='<div class="flex items-start gap-2"><span class="text-base leading-none mt-0.5">'+icon+'</span><div class="flex-1 min-w-0">'+(head?('<div class="mb-1">'+head+'</div>'):'')+bodyHtml+'</div></div>';
+  log.appendChild(card);log.scrollTop=1e9;
+}
+async function ctfReadFile(file){
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve(String(reader.result).split(',')[1]||'');
+    reader.onerror=()=>reject(reader.error||new Error('read failed'));
+    reader.readAsDataURL(file);
+  });
+}
+function ctfReset(){
+  if(ctfState.timer){clearInterval(ctfState.timer);ctfState.timer=null;}
+  ctfState.jobId=null;ctfState.rendered=0;
+  $('#ctf-flag-box').classList.add('hidden');
+  const log=ctfLog();if(log)log.innerHTML='<div class="text-slate-500 text-xs">'+esc(t('ctf_log_empty'))+'</div>';
+}
+async function startCtf(){
+  if(ctfState.timer)return; // already running
+  const target=$('#ctf-target').value.trim();
+  const notes=$('#ctf-notes').value.trim();
+  if(!target&&!notes&&!ctfState.file){toast(t('ctf_need_input'),'warn');return;}
+  const body={
+    target,flagFormat:$('#ctf-format').value.trim(),notes,
+    maxSteps:Number($('#ctf-steps').value)||14,
+  };
+  if(ctfState.file){body.fileBase64=ctfState.file;body.filename=ctfState.fileName;}
+  ctfReset();
+  $('#ctf-run').setAttribute('disabled','');$('#ctf-run').classList.add('opacity-50');
+  $('#ctf-stop').classList.remove('hidden');
+  ctfSetStatus('ctf_running');
+  const log=ctfLog();if(log)log.innerHTML='';
+  let started;
+  try{
+    const res=await fetch('/api/ai/ctf/start',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    started=await res.json().catch(()=>({}));
+    if(!res.ok){
+      const msg=res.status===409?t('ctf_no_key'):String(started.message||started.error||('HTTP '+res.status));
+      ctfSetStatus('ctf_error',msg);toast(msg,'warn');ctfEndRun();return;
+    }
+  }catch(e){ctfSetStatus('ctf_error',String(e?.message||e));ctfEndRun();return;}
+  ctfState.jobId=started.jobId;
+  $('#ctf-meta').textContent=(started.provider||'')+' · '+(started.model||'')+' · ≤'+(started.maxSteps||body.maxSteps)+' '+(state.lang==='ar'?'خطوة':'steps');
+  ctfState.timer=setInterval(pollCtf,1600);
+  pollCtf();
+}
+async function pollCtf(){
+  if(!ctfState.jobId)return;
+  let data;
+  try{
+    const res=await fetch('/api/ai/ctf/status?id='+encodeURIComponent(ctfState.jobId),{credentials:'same-origin'});
+    data=await res.json().catch(()=>({}));
+    if(!res.ok){ctfSetStatus('ctf_error',String(data.message||('HTTP '+res.status)));ctfEndRun();return;}
+  }catch{return;} // transient network error — keep polling
+  const steps=Array.isArray(data.steps)?data.steps:[];
+  for(;ctfState.rendered<steps.length;ctfState.rendered++)ctfAppendStep(steps[ctfState.rendered]);
+  if(data.status!=='running'){
+    ctfEndRun();
+    if(data.solved&&data.flag){
+      $('#ctf-flag').textContent=data.flag;
+      $('#ctf-flag-box').classList.remove('hidden');
+      ctfSetStatus('ctf_solved',Math.round((data.elapsed||0)/1000)+'s');
+      toast(t('ctf_solved'),'ok');
+    }else if(data.status==='error'){
+      ctfSetStatus('ctf_error',String(data.reason||''));
+    }else{
+      ctfSetStatus('ctf_done');
+    }
+  }
+}
+function ctfEndRun(){
+  if(ctfState.timer){clearInterval(ctfState.timer);ctfState.timer=null;}
+  $('#ctf-run').removeAttribute('disabled');$('#ctf-run').classList.remove('opacity-50');
+  $('#ctf-stop').classList.add('hidden');
+}
+function stopCtf(){ctfEndRun();ctfState.jobId=null;ctfSetStatus('ctf_stopped');}
+$('#ctf-file')?.addEventListener('change',async event=>{
+  const file=event.target.files&&event.target.files[0];
+  const info=$('#ctf-file-info');
+  if(!file){ctfState.file=null;ctfState.fileName='';if(info)info.textContent='';return;}
+  if(file.size>6*1024*1024){toast(t('ctf_file_too_big'),'warn');event.target.value='';ctfState.file=null;if(info)info.textContent='';return;}
+  try{ctfState.file=await ctfReadFile(file);ctfState.fileName=file.name;
+    if(info)info.textContent=file.name+' — '+Math.max(1,Math.round(file.size/1024))+' KB';}
+  catch{ctfState.file=null;if(info)info.textContent='';}
+});
+$('#ctf-steps')?.addEventListener('input',event=>{const v=$('#ctf-steps-val');if(v)v.textContent=event.target.value;});
+
 function handleAppAction(event){
   const element=event.target.closest?.('[data-action]');if(!element)return;
   const action=element.dataset.action;
@@ -3518,6 +3733,9 @@ function handleAppAction(event){
     case 'set-baseline':setCurrentAsBaseline();break;
     case 'print-report':printReport();break;
     case 'clear-chat':clearChat();break;
+    case 'run-ctf':startCtf();break;
+    case 'stop-ctf':stopCtf();break;
+    case 'copy-ctf-flag':{const f=$('#ctf-flag').textContent;if(f){try{await navigator.clipboard.writeText(f);toast(t('ctf_copied'),'ok')}catch{toast(f,'info')}}break;}
     case 'send-chat':sendMsg();break;
     case 'send-chip':sendMsg(element.textContent);break;
     case 'toggle-switch':element.classList.toggle('on');element.setAttribute('aria-checked',String(element.classList.contains('on')));break;

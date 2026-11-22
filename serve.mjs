@@ -9,6 +9,7 @@ import { exec, execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHmac, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { AI_MODELS, AI_SYSTEM_PROMPT, VALID_AI_PROVIDERS, aiProviderCall, buildAgentMessages, maskKey } from './ai-agent.mjs';
+import { CTF_SYSTEM_PROMPT, CTF_FILE_MAX_BYTES, CTF_MAX_STEPS_DEFAULT, CTF_MAX_STEPS_CAP, solveCtf } from './ctf-agent.mjs';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 function loadLocalEnvironment() {
   if (process.env.NODE_ENV === 'production') return;
@@ -59,6 +60,36 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.
 const DATA_DIR = process.env.REASONIX_DATA_DIR ? path.resolve(process.env.REASONIX_DATA_DIR) : path.join(ROOT, 'data');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const sessions = new Map();
+const ctfJobs = new Map();            // jobId -> { email, status, steps, solved, flag, reason, startedAt, finishedAt }
+const CTF_JOB_TTL_MS = 30 * 60_000;
+const CTF_MAX_ACTIVE_PER_USER = 2;
+function cleanupCtfJobs() {
+  const now = Date.now();
+  for (const [id, job] of ctfJobs) {
+    const age = now - (job.finishedAt || job.startedAt || now);
+    if (job.status !== 'running' && age > CTF_JOB_TTL_MS) ctfJobs.delete(id);
+  }
+  if (ctfJobs.size > 500) { // hard cap: drop the oldest finished jobs
+    const finished = [...ctfJobs.entries()].filter(([, j]) => j.status !== 'running')
+      .sort((a, b) => (a[1].finishedAt || 0) - (b[1].finishedAt || 0));
+    for (const [id] of finished.slice(0, ctfJobs.size - 500)) ctfJobs.delete(id);
+  }
+}
+// Resolve which provider + key to use for an account. An account's own key wins;
+// otherwise the server-wide AI_API_KEY is used with REASONIX_AI_PROVIDER (so a
+// central key works no matter what the account's provider default is).
+function resolveAiCredentials(user) {
+  const ownKey = user?.aiApiKey || '';
+  if (ownKey) {
+    const provider = VALID_AI_PROVIDERS.includes(user.aiProvider) ? user.aiProvider : 'openai';
+    return { provider, apiKey: ownKey, usingServerKey: false };
+  }
+  const serverProvider = String(process.env.REASONIX_AI_PROVIDER || '').toLowerCase();
+  const provider = VALID_AI_PROVIDERS.includes(serverProvider) ? serverProvider
+    : (VALID_AI_PROVIDERS.includes(user?.aiProvider) ? user.aiProvider : 'openai');
+  const apiKey = process.env.AI_API_KEY || '';
+  return { provider, apiKey, usingServerKey: Boolean(apiKey) };
+}
 const authAttempts = new Map();
 const scannerAttempts = new Map();
 const scanStartQueues = new Map();
@@ -326,8 +357,7 @@ async function authRoute(req, res, pathname) {
     if (!conversation.question) return sendJson(res, 400, { error: 'السؤال مطلوب.' });
     const user = (await readUsers()).find(item => item.email === session.email);
     if (!user) return sendJson(res, 401, { error: 'الجلسة غير صالحة.' });
-    const provider = VALID_AI_PROVIDERS.includes(user.aiProvider) ? user.aiProvider : 'openai';
-    const apiKey = user.aiApiKey || process.env.AI_API_KEY || '';
+    const { provider, apiKey } = resolveAiCredentials(user);
     if (!apiKey) return sendJson(res, 409, { error: 'no-api-key', message: 'أضف مفتاح AI API من الإعدادات لتشغيل الوكيل الأمني.' });
     if (!allowScannerAttempt(session.email, '/ai/ask'))
       return sendJson(res, 429, { error: 'rate-limited', message: 'طلبات كثيرة للوكيل. انتظر دقيقة ثم أعد المحاولة.' });
@@ -342,7 +372,101 @@ async function authRoute(req, res, pathname) {
         message: timedOut ? 'انتهت مهلة الاتصال بمزود الذكاء الاصطناعي؛ أعد المحاولة.' : String(error?.message || error).slice(0, 300) });
     }
   }
+  /* ====== وكيل حل CTF: بدء المهمة + استعلام الحالة ====== */
+  if (req.method === 'POST' && pathname === '/api/ai/ctf/start') {
+    if (!session) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول.' });
+    const input = await readBody(req, (CTF_FILE_MAX_BYTES * 2) + 64 * 1024); // base64 file + fields
+    const user = (await readUsers()).find(item => item.email === session.email);
+    if (!user) return sendJson(res, 401, { error: 'الجلسة غير صالحة.' });
+    const { provider, apiKey } = resolveAiCredentials(user);
+    if (!apiKey) return sendJson(res, 409, { error: 'no-api-key', message: 'أضف مفتاح AI API من الإعدادات لتشغيل وكيل الـCTF.' });
+    if (!allowScannerAttempt(session.email, '/ai/ctf'))
+      return sendJson(res, 429, { error: 'rate-limited', message: 'طلبات كثيرة لوكيل CTF. انتظر دقيقة ثم أعد المحاولة.' });
+    const active = [...ctfJobs.values()].filter(j => j.email === session.email && j.status === 'running').length;
+    if (active >= CTF_MAX_ACTIVE_PER_USER)
+      return sendJson(res, 429, { error: 'busy', message: 'لديك مهمة CTF قيد التنفيذ بالفعل. انتظر انتهاءها.' });
+
+    const target = String(input.target || '').trim().slice(0, 2000);
+    const flagFormat = String(input.flagFormat || '').trim().slice(0, 200);
+    const notes = String(input.notes || '').slice(0, 200_000);
+    const maxSteps = Math.min(Math.max(parseInt(input.maxSteps, 10) || CTF_MAX_STEPS_DEFAULT, 1), CTF_MAX_STEPS_CAP);
+    let file = null, filename = String(input.filename || 'upload').slice(0, 200);
+    if (input.fileBase64) {
+      try { file = Buffer.from(String(input.fileBase64), 'base64'); } catch { file = null; }
+      if (file && file.length > CTF_FILE_MAX_BYTES)
+        return sendJson(res, 413, { error: 'file-too-large', message: `الملف أكبر من الحد (${Math.floor(CTF_FILE_MAX_BYTES / 1024 / 1024)}MB).` });
+      if (file && file.length === 0) file = null;
+    }
+    if (!target && !file && !notes)
+      return sendJson(res, 400, { error: 'empty', message: 'أدخل هدفاً (URL) أو ارفع ملفاً أو الصق نص التحدي.' });
+
+    cleanupCtfJobs();
+    const jobId = randomBytes(12).toString('hex');
+    const job = { email: session.email, status: 'running', steps: [], solved: false, flag: null,
+      reason: null, startedAt: Date.now(), finishedAt: null, provider, model: AI_MODELS[provider] };
+    ctfJobs.set(jobId, job);
+    const identityIp = clientIpForAudit(req);
+
+    // Run the agent loop in the background; the client polls /status for progress.
+    (async () => {
+      try {
+        const result = await solveCtf({
+          target, flagFormat, notes, file, filename, maxSteps,
+          callModel: messages => aiProviderCall(provider, apiKey, CTF_SYSTEM_PROMPT, messages),
+          scan: target ? (t => internalQuickScan(session.email, identityIp, t || target)) : null,
+          onStep: step => { if (job.steps.length < 200) job.steps.push({ ...step, at: Date.now() }); },
+        });
+        job.solved = result.solved; job.flag = result.flag; job.reason = result.reason;
+        job.status = result.solved ? 'solved' : 'done';
+      } catch (error) {
+        job.status = 'error';
+        job.reason = String(error?.message || error).slice(0, 300);
+        job.steps.push({ type: 'error', message: job.reason, at: Date.now() });
+      } finally { job.finishedAt = Date.now(); }
+    })();
+
+    return sendJson(res, 200, { jobId, provider, model: AI_MODELS[provider], maxSteps });
+  }
+  if (req.method === 'GET' && pathname === '/api/ai/ctf/status') {
+    if (!session) return sendJson(res, 401, { error: 'يرجى تسجيل الدخول.' });
+    const id = new URL(req.url, 'http://localhost').searchParams.get('id') || '';
+    const job = ctfJobs.get(id);
+    if (!job || job.email !== session.email) return sendJson(res, 404, { error: 'not-found', message: 'المهمة غير موجودة أو انتهت صلاحيتها.' });
+    return sendJson(res, 200, {
+      status: job.status, solved: job.solved, flag: job.flag, reason: job.reason,
+      provider: job.provider, model: job.model, steps: job.steps,
+      elapsed: (job.finishedAt || Date.now()) - job.startedAt,
+    });
+  }
   return false;
+}
+// Best-effort real scan for the CTF agent: calls the scan-server quick-scan
+// (Nmap + SQLmap) with the same signed-identity headers proxyScanner uses, and
+// returns a compact text summary. Never throws into the agent loop.
+async function internalQuickScan(identityUser, identityIp, target) {
+  try {
+    const url = `http://127.0.0.1:${scanPort}/quick-scan`;
+    const identityTime = String(Date.now());
+    const identityPayload = [identityTime, TENANT_ID, identityUser, identityIp].join('\n');
+    const headers = {
+      'content-type': 'application/json',
+      'x-reasonix-user': identityUser,
+      'x-reasonix-tenant': TENANT_ID,
+      'x-reasonix-ip': identityIp,
+      'x-reasonix-issued-at': identityTime,
+      'x-reasonix-signature': createHmac('sha256', DATA_ENCRYPTION_KEY).update(identityPayload).digest('hex'),
+    };
+    const upstream = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ target }), signal: AbortSignal.timeout(120_000) });
+    const data = await upstream.json().catch(() => null);
+    if (!upstream.ok || !data) return `تعذّر الفحص السريع (HTTP ${upstream.status}). استخدم أداة http يدوياً.`;
+    const findings = Array.isArray(data.findings) ? data.findings : [];
+    const lines = findings.slice(0, 40).map(f =>
+      `- [${f.sev}] ${f.title} @ ${f.ep || ''}${f.evidence?.length ? ' | ' + f.evidence.slice(0, 2).join(' ; ') : ''}`);
+    const toolOut = Array.isArray(data.tools) ? data.tools.map(t => `${t.id}: ${String(t.output || t.status || '').slice(0, 800)}`).join('\n') : '';
+    return `ملخص فحص ${data.target || target}:\n${lines.join('\n') || 'لا نتائج بارزة'}\n[مخرجات الأدوات]\n${toolOut}`.slice(0, 4000);
+  } catch (error) {
+    return `تعذّر الفحص السريع: ${String(error?.message || error).slice(0, 200)}. استخدم أداة http يدوياً.`;
+  }
 }
 function allowAuthAttempt(req) {
   const ip = req.socket.remoteAddress || 'unknown';

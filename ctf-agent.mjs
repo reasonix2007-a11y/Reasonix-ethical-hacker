@@ -1,0 +1,1394 @@
+// Reasonix CTF Agent — an agentic loop that actually solves CTF challenges on
+// authorized targets. The AI model only decides WHICH tool to run next; every
+// tool here is deterministic and executed server-side against real data, and a
+// flag is only ever reported when it (a) matches the required flag format and
+// (b) literally appears in evidence the agent collected. The agent never invents
+// a flag. Crypto/Encoding coverage is deep and deterministic: auto multi-layer
+// decoder; RSA (factor/Fermat/Pollard-rho, Wiener, small-e cube root, common
+// modulus, common factor, Håstad); MT19937 state recovery; XOR (single-byte,
+// repeating-key, crib-drag, known-plaintext); Vigenère & Affine; JWT (alg=none,
+// weak-secret brute); hash dictionary cracking. Web uses real HTTP + scanner.
+// Each tool says honestly when it cannot proceed; Reversing-Pwn remains
+// best-effort static analysis only (no emulation), and we say so.
+
+import zlib from 'node:zlib';
+import { Buffer } from 'node:buffer';
+import { createHash, createHmac } from 'node:crypto';
+
+export const CTF_MAX_STEPS_DEFAULT = 14;
+export const CTF_MAX_STEPS_CAP = 24;
+const HTTP_TIMEOUT_MS = 20_000;
+const HTTP_MAX_BODY = 200_000;          // bytes of a fetched body we keep
+const EVIDENCE_CAP = 400_000;           // total evidence kept for the honesty gate
+const OBS_TEXT_CAP = 6_000;             // chars of a single observation shown to the model
+export const CTF_FILE_MAX_BYTES = 6 * 1024 * 1024;
+
+/* ------------------------------------------------------------------ */
+/* Flag-format handling                                                */
+/* ------------------------------------------------------------------ */
+
+// Turn the user's "flag format" into a RegExp. Accepts a raw regex, a template
+// with "..." as the body placeholder, or a plain prefix. Falls back to common
+// CTF wrappers. Always case-sensitive unless the user writes a regex of their own.
+export function buildFlagRegex(format) {
+  const raw = String(format || '').trim();
+  if (!raw) return /(?:flag|FLAG|ctf|CTF|HTB|htb|key|KEY|picoCTF)\{[^}\r\n]{1,256}\}/;
+  // Looks like a hand-written regex → use as-is (guard against catastrophic input length).
+  if (/[\\(\[]|\.\*|\.\+|\[\^/.test(raw) && raw.length <= 300) {
+    try { return new RegExp(raw); } catch { /* fall through to template handling */ }
+  }
+  let source = raw.slice(0, 200);
+  const hasBody = /\.\.\.|\{\s*\}|\*/.test(source);
+  // Escape every regex metachar, then re-open the body placeholder.
+  source = source.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (hasBody) {
+    source = source.replace(/\\\.\\\.\\\./g, '[^}\\r\\n]{1,256}')  // "..."
+                   .replace(/\\\{\\\}/g, '{[^}\\r\\n]{1,256}}')     // "{}"
+                   .replace(/\\\*/g, '[^}\\r\\n]{1,256}');          // "*"
+  } else if (/\\\{[^{}]*$/.test(source) || /\{\s*$/.test(raw)) {
+    // A bare "prefix{" → match to the closing brace.
+    source = source.replace(/\\\{\s*$/, '\\{[^}\\r\\n]{1,256}\\}');
+  } else {
+    // A bare prefix with no braces → assume prefix{...}.
+    source = `${source}\\{[^}\\r\\n]{1,256}\\}`;
+  }
+  try { return new RegExp(source); } catch { return /(?:flag|FLAG|ctf|CTF)\{[^}\r\n]{1,256}\}/; }
+}
+
+export function findFlag(text, flagRegex) {
+  if (typeof text !== 'string' || !text) return null;
+  const match = flagRegex.exec(text);
+  flagRegex.lastIndex = 0;
+  return match ? match[0] : null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Deterministic decoders (crypto / encoding category)                */
+/* ------------------------------------------------------------------ */
+
+const SCHEME_LIST = ['base64', 'base64url', 'base32', 'base58', 'hex', 'url', 'rot13', 'rot47', 'atbash',
+  'binary', 'decimal', 'morse', 'reverse', 'gzip', 'zlib', 'ascii85', 'utf16'];
+
+const MORSE = {
+  '.-':'A','-...':'B','-.-.':'C','-..':'D','.':'E','..-.':'F','--.':'G','....':'H','..':'I',
+  '.---':'J','-.-':'K','.-..':'L','--':'M','-.':'N','---':'O','.--.':'P','--.-':'Q','.-.':'R',
+  '...':'S','-':'T','..-':'U','...-':'V','.--':'W','-..-':'X','-.--':'Y','--..':'Z',
+  '-----':'0','.----':'1','..---':'2','...--':'3','....-':'4','.....':'5','-....':'6',
+  '--...':'7','---..':'8','----.':'9','.-.-.-':'.','--..--':',','..--..':'?','-..-.':'/',
+};
+
+function rotN(text, n) {
+  return text.replace(/[a-z]/g, c => String.fromCharCode((c.charCodeAt(0) - 97 + n) % 26 + 97))
+             .replace(/[A-Z]/g, c => String.fromCharCode((c.charCodeAt(0) - 65 + n) % 26 + 65));
+}
+
+function base32Decode(input) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const clean = String(input).toUpperCase().replace(/=+$/,'').replace(/\s+/g,'');
+  let bits = 0, value = 0; const out = [];
+  for (const ch of clean) {
+    const idx = alphabet.indexOf(ch);
+    if (idx === -1) throw new Error(`حرف Base32 غير صالح: ${ch}`);
+    value = (value << 5) | idx; bits += 5;
+    if (bits >= 8) { bits -= 8; out.push((value >> bits) & 0xff); }
+  }
+  return Buffer.from(out);
+}
+
+function base58Decode(input) {
+  const AL = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  const str = String(input).trim();
+  const bytes = [0];
+  for (const ch of str) {
+    const val = AL.indexOf(ch);
+    if (val < 0) throw new Error(`حرف Base58 غير صالح: ${ch}`);
+    let carry = val;
+    for (let j = 0; j < bytes.length; j++) { carry += bytes[j] * 58; bytes[j] = carry & 0xff; carry >>= 8; }
+    while (carry) { bytes.push(carry & 0xff); carry >>= 8; }
+  }
+  for (const ch of str) { if (ch === '1') bytes.push(0); else break; }
+  return Buffer.from(bytes.reverse());
+}
+
+function ascii85Decode(input) {
+  let s = String(input).replace(/^<~/, '').replace(/~>$/, '').replace(/\s+/g, '');
+  const out = []; let tuple = [];
+  for (const ch of s) {
+    if (ch === 'z' && tuple.length === 0) { out.push(0, 0, 0, 0); continue; }
+    const v = ch.charCodeAt(0) - 33;
+    if (v < 0 || v > 84) throw new Error('حرف ASCII85 غير صالح');
+    tuple.push(v);
+    if (tuple.length === 5) {
+      let n = 0; for (const t of tuple) n = n * 85 + t;
+      out.push((n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff);
+      tuple = [];
+    }
+  }
+  if (tuple.length) {
+    const pad = 5 - tuple.length;
+    for (let i = 0; i < pad; i++) tuple.push(84);
+    let n = 0; for (const t of tuple) n = n * 85 + t;
+    const bytes = [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+    for (let i = 0; i < 4 - pad; i++) out.push(bytes[i]);
+  }
+  return Buffer.from(out);
+}
+
+// Decode `data` under `scheme`. `key` is used by xor/rotN. Returns a string.
+export function decode(scheme, data, key = '') {
+  const text = String(data ?? '');
+  switch (String(scheme || '').toLowerCase()) {
+    case 'base64': case 'b64': return Buffer.from(text.replace(/\s+/g, ''), 'base64').toString('utf8');
+    case 'base64url': return Buffer.from(text.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, ''), 'base64').toString('utf8');
+    case 'base32': return base32Decode(text).toString('utf8');
+    case 'base58': return base58Decode(text).toString('utf8');
+    case 'hex': {
+      const h = text.replace(/0x/gi, '').replace(/[\s:,]+/g, '');
+      if (!/^[0-9a-f]*$/i.test(h) || h.length % 2) throw new Error('سلسلة hex غير صالحة');
+      return Buffer.from(h, 'hex').toString('utf8');
+    }
+    case 'url': case 'urldecode': return decodeURIComponent(text.replace(/\+/g, ' '));
+    case 'rot13': return rotN(text, 13);
+    case 'rotn': case 'rot': { const n = ((parseInt(key, 10) || 0) % 26 + 26) % 26; return rotN(text, n); }
+    case 'rot47': return text.replace(/[!-~]/g, c => String.fromCharCode(33 + (c.charCodeAt(0) - 33 + 47) % 94));
+    case 'atbash': return text.replace(/[a-z]/g, c => String.fromCharCode(219 - c.charCodeAt(0)))
+                              .replace(/[A-Z]/g, c => String.fromCharCode(155 - c.charCodeAt(0)));
+    case 'binary': {
+      const bits = text.replace(/[^01]/g, '');
+      let out = ''; for (let i = 0; i + 8 <= bits.length; i += 8) out += String.fromCharCode(parseInt(bits.slice(i, i + 8), 2));
+      return out;
+    }
+    case 'decimal': case 'dec': return text.trim().split(/[\s,]+/).filter(Boolean).map(n => String.fromCharCode(parseInt(n, 10) & 0x10ffff)).join('');
+    case 'morse': return text.trim().split(/\s*\/\s*|\s{2,}/).map(word =>
+        word.trim().split(/\s+/).map(code => MORSE[code] || '').join('')).join(' ').trim();
+    case 'reverse': return [...text].reverse().join('');
+    case 'xor': {
+      if (!key) throw new Error('XOR يحتاج مفتاحاً (key)');
+      const keyBytes = /^[0-9a-f]+$/i.test(key) && key.length % 2 === 0 && key.length > 2
+        ? Buffer.from(key, 'hex') : Buffer.from(key, 'utf8');
+      const src = Buffer.from(text, 'latin1');
+      const out = Buffer.alloc(src.length);
+      for (let i = 0; i < src.length; i++) out[i] = src[i] ^ keyBytes[i % keyBytes.length];
+      return out.toString('utf8');
+    }
+    case 'gzip': return zlib.gunzipSync(Buffer.from(text, 'base64')).toString('utf8');
+    case 'zlib': case 'inflate': return zlib.inflateSync(Buffer.from(text, 'base64')).toString('utf8');
+    case 'ascii85': case 'base85': return ascii85Decode(text).toString('utf8');
+    case 'utf16': return Buffer.from(text.replace(/\s+/g, ''), 'hex').toString('utf16le');
+    default: throw new Error(`مخطط فك غير مدعوم: ${String(scheme).slice(0, 30)}. المتاح: ${SCHEME_LIST.join(', ')}, xor`);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* RSA solver (crypto category) — deterministic, bounded.              */
+/* Honest limits: only works when n factors within our effort budget   */
+/* (typical CTF moduli: small, or primes close enough for Fermat).     */
+/* ------------------------------------------------------------------ */
+
+function toBigInt(value) {
+  const s = String(value ?? '').trim().replace(/[\s,_]/g, '');
+  if (/^0x[0-9a-f]+$/i.test(s)) return BigInt(s);
+  if (/^\d+$/.test(s)) return BigInt(s);
+  throw new Error(`قيمة عددية غير صالحة: ${s.slice(0, 40)}`);
+}
+function modpow(base, exp, mod) {
+  base = ((base % mod) + mod) % mod; let r = 1n;
+  while (exp > 0n) { if (exp & 1n) r = (r * base) % mod; base = (base * base) % mod; exp >>= 1n; }
+  return r;
+}
+function gcdBig(a, b) { a = a < 0n ? -a : a; b = b < 0n ? -b : b; while (b) { [a, b] = [b, a % b]; } return a; }
+function absBig(x) { return x < 0n ? -x : x; }
+function isqrt(n) {
+  if (n < 0n) throw new Error('جذر لعدد سالب');
+  if (n < 2n) return n;
+  let x = n, y = (x + 1n) >> 1n;
+  while (y < x) { x = y; y = (x + n / x) >> 1n; }
+  return x;
+}
+function modinv(a, m) {
+  let [oldR, r] = [((a % m) + m) % m, m];
+  let [oldS, s] = [1n, 0n];
+  while (r) { const q = oldR / r; [oldR, r] = [r, oldR - q * r]; [oldS, s] = [s, oldS - q * s]; }
+  if (oldR !== 1n) throw new Error('لا يوجد معكوس ضربي (e و φ غير أوّليين نسبياً).');
+  return ((oldS % m) + m) % m;
+}
+const SMALL_PRIMES = [2n,3n,5n,7n,11n,13n,17n,19n,23n,29n,31n,37n,41n,43n,47n];
+function isProbablePrime(n) {
+  if (n < 2n) return false;
+  for (const p of SMALL_PRIMES) { if (n % p === 0n) return n === p; }
+  let d = n - 1n, r = 0n;
+  while ((d & 1n) === 0n) { d >>= 1n; r++; }
+  for (const a of [2n,3n,5n,7n,11n,13n,17n,19n,23n,29n,31n,37n]) {
+    let x = modpow(a % n, d, n);
+    if (x === 1n || x === n - 1n) continue;
+    let composite = true;
+    for (let i = 0n; i < r - 1n; i++) { x = (x * x) % n; if (x === n - 1n) { composite = false; break; } }
+    if (composite) return false;
+  }
+  return true;
+}
+function fermatFactor(n, maxIter = 400_000) {
+  if ((n & 1n) === 0n) return 2n;
+  let a = isqrt(n); if (a * a < n) a++;
+  for (let i = 0; i < maxIter; i++, a++) {
+    const b2 = a * a - n;
+    const b = isqrt(b2);
+    if (b * b === b2) { const f = a - b; if (f > 1n && f < n) return f; if (f === 1n) continue; }
+  }
+  return null;
+}
+function pollardRho(n, deadline) {
+  if ((n & 1n) === 0n) return 2n;
+  for (let c = 1n; c < 20n; c++) {
+    let x = 2n, y = 2n, d = 1n;
+    const f = v => ((v * v) % n + c) % n;
+    while (d === 1n) {
+      if (Date.now() > deadline) return null;
+      x = f(x); y = f(f(y));
+      d = gcdBig(absBig(x - y), n);
+    }
+    if (d !== n) return d;
+  }
+  return null;
+}
+function factorize(n, budgetMs = 12_000) {
+  const deadline = Date.now() + budgetMs;
+  const factors = [];
+  const stack = [n];
+  while (stack.length) {
+    if (Date.now() > deadline) throw new Error('تعذّر تحليل n ضمن المهلة — المعامل أكبر من قدرة هذا الوكيل على التحليل بصدق.');
+    const m = stack.pop();
+    if (m === 1n) continue;
+    if (isProbablePrime(m)) { factors.push(m); continue; }
+    let d = null;
+    for (const p of SMALL_PRIMES) { if (m % p === 0n) { d = p; break; } }
+    if (!d) d = fermatFactor(m);
+    if (!d) d = pollardRho(m, deadline);
+    if (!d) throw new Error('فشل تحليل n إلى عوامله الأولية (المعامل قوي جداً لهذا الوكيل).');
+    stack.push(d, m / d);
+  }
+  return factors.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+function bigintToBytes(m) {
+  if (m === 0n) return Buffer.from([0]);
+  let hex = m.toString(16); if (hex.length % 2) hex = '0' + hex;
+  return Buffer.from(hex, 'hex');
+}
+// Integer k-th root (floor) of a BigInt.
+function irootBig(n, k) {
+  if (n < 0n) throw new Error('جذر لعدد سالب');
+  if (n < 2n) return n;
+  const kk = BigInt(k);
+  let hi = 1n; while (hi ** kk <= n) hi <<= 1n;
+  let lo = hi >> 1n;
+  while (lo < hi) { const mid = (lo + hi + 1n) >> 1n; if (mid ** kk <= n) lo = mid; else hi = mid - 1n; }
+  return lo;
+}
+function parseBigList(v) {
+  if (Array.isArray(v)) return v.map(toBigInt);
+  return String(v ?? '').match(/0x[0-9a-f]+|\d+/gi)?.map(toBigInt) || [];
+}
+function rsaResult(info, M) {
+  const bytes = bigintToBytes(M);
+  return { report: `${info.join('\n')}\nm (عدد) = ${M}\nm (نص) = ${bytes.toString('utf8')}`,
+    evidence: `${bytes.toString('utf8')}\n${bytes.toString('latin1')}\n${M}\n${bytes.toString('hex')}` };
+}
+// Common-modulus attack: same n, two coprime exponents, two ciphertexts.
+function rsaCommonModulus(a) {
+  const n = toBigInt(a.n), e1 = toBigInt(a.e ?? a.e1), e2 = toBigInt(a.e2), c1 = toBigInt(a.c ?? a.c1), c2 = toBigInt(a.c2);
+  // Extended gcd of e1,e2.
+  let [oldR, r] = [e1, e2], [oldS, s] = [1n, 0n], [oldT, t] = [0n, 1n];
+  while (r) { const q = oldR / r; [oldR, r] = [r, oldR - q * r]; [oldS, s] = [s, oldS - q * s]; [oldT, t] = [t, oldT - q * t]; }
+  if (oldR !== 1n) throw new Error('الأُسّان ليسا أوّليين نسبياً — هجوم المعامل المشترك لا ينطبق.');
+  const inv = x => modinv(((x % n) + n) % n, n);
+  const m = (modpow(oldS < 0n ? inv(c1) : c1, oldS < 0n ? -oldS : oldS, n) *
+             modpow(oldT < 0n ? inv(c2) : c2, oldT < 0n ? -oldT : oldT, n)) % n;
+  return rsaResult(['هجوم المعامل المشترك (common modulus) نجح.', `n = ${n}`], m);
+}
+// Common-factor: two moduli share a prime → gcd factors both.
+function rsaCommonFactor(a) {
+  const n = toBigInt(a.n), n2 = toBigInt(a.n2), e = toBigInt(a.e ?? 65537n), c = toBigInt(a.c);
+  const p = gcdBig(n, n2);
+  if (p === 1n || p === n) throw new Error('لا يوجد عامل مشترك بين المعاملين.');
+  const q = n / p, phi = (p - 1n) * (q - 1n), d = modinv(e, phi);
+  return rsaResult(['عامل مشترك بين معاملين (shared prime) نجح.', `p = ${p}`, `q = ${q}`, `d = ${d}`], modpow(c, d, n));
+}
+// Håstad broadcast / small-e: eth root over CRT-combined ciphertexts (or single).
+function rsaBroadcast(a) {
+  const e = Number(toBigInt(a.e ?? 3n));
+  const ns = parseBigList(a.n), cs = parseBigList(a.c);
+  if (ns.length === 1) { // plain cube-root (no modular reduction occurred)
+    const r = irootBig(cs[0], e);
+    if (r ** BigInt(e) === cs[0]) return rsaResult([`جذر نسبته e=${e} (الرسالة أصغر من n) نجح.`], r);
+    throw new Error('الجذر غير تام — لم تكن الرسالة صغيرة بما يكفي.');
+  }
+  if (ns.length < e) throw new Error(`Håstad يحتاج ${e} رسائل على الأقل (e=${e})، وُجد ${ns.length}.`);
+  // CRT combine the first e congruences.
+  let N = 1n; for (let i = 0; i < e; i++) N *= ns[i];
+  let x = 0n;
+  for (let i = 0; i < e; i++) { const Ni = N / ns[i]; x = (x + cs[i] * Ni * modinv(Ni % ns[i], ns[i])) % N; }
+  const r = irootBig(x, e);
+  if (r ** BigInt(e) === x) return rsaResult([`هجوم Håstad broadcast (e=${e}) نجح.`], r);
+  throw new Error('جذر Håstad غير تام — تحقّق من المدخلات.');
+}
+// Wiener's attack: when d is small (e is large, close to n), the continued-fraction
+// convergents of e/n reveal k/d. Returns the private exponent d, or null.
+function wienerAttack(e, n) {
+  // Continued-fraction quotients of e/n.
+  const cf = []; let [a, b] = [e, n];
+  while (b) { cf.push(a / b); [a, b] = [b, a % b]; }
+  // Walk the convergents h/k.
+  let h0 = 0n, h1 = 1n, k0 = 1n, k1 = 0n;
+  for (const q of cf) {
+    const h = q * h1 + h0, k = q * k1 + k0;
+    h0 = h1; h1 = h; k0 = k1; k1 = k;
+    const kNum = h, dCand = k;          // convergent = k/d in Wiener's notation
+    if (kNum === 0n || dCand === 0n) continue;
+    if ((e * dCand - 1n) % kNum !== 0n) continue;
+    const phi = (e * dCand - 1n) / kNum;
+    const s = n - phi + 1n;             // p + q
+    const disc = s * s - 4n * n;        // (p - q)^2
+    if (disc < 0n) continue;
+    const r = isqrt(disc);
+    if (r * r === disc) return dCand;   // exact square → genuine d
+  }
+  return null;
+}
+// Solve textbook RSA. Give {n,e,c} to recover the plaintext integer and its bytes,
+// or pass d directly to skip factoring. Returns a report + evidence (the decoded text).
+export function rsaSolve(args = {}) {
+  const { n, e, c, d } = args;
+  // Route to a specialised attack when the inputs signal one.
+  if (args.c2 != null && args.e2 != null) return rsaCommonModulus(args);          // common modulus
+  if (args.n2 != null) return rsaCommonFactor(args);                              // shared prime
+  if (Array.isArray(n) || Array.isArray(c) || /[,\s].*\d.*[,\s]/.test(String(n))) // broadcast (multiple n/c)
+    { const ns = parseBigList(n); if (ns.length > 1) return rsaBroadcast(args); }
+  const N = toBigInt(n);
+  const E = (e != null && String(e).trim()) ? toBigInt(e) : 65537n;
+  const C = toBigInt(c);
+  const info = [`n = ${N}`, `e = ${E}`, `c = ${C}`];
+  let D;
+  if (d != null && String(d).trim()) {
+    D = toBigInt(d);
+    info.push('استُخدم d المعطى مباشرةً.');
+  } else if (E <= 11n && irootBig(C, Number(E)) ** E === C) {
+    // Small e with un-reduced message: plaintext is the exact eth root of c.
+    info.push(`✔ هجوم الجذر (e=${E}، الرسالة أصغر من n) نجح.`);
+    return rsaResult(info, irootBig(C, Number(E)));
+  } else {
+    // Wiener first: cheap, and the only hope when n is 1024-bit+ but d is small
+    // (e large/close to n). Try it before attempting to factor a big modulus.
+    const wiener = wienerAttack(E, N);
+    if (wiener) {
+      D = wiener;
+      info.push('✔ هجوم Wiener نجح (d صغير / e كبير قريب من n).');
+      info.push(`d = ${D}`);
+    } else {
+      const factors = factorize(N);
+      info.push(`عوامل n (${factors.length}): ${factors.join(' × ')}`);
+      let phi = 1n;
+      for (const p of [...new Set(factors.map(String))].map(BigInt)) {
+        const count = factors.filter(f => f === p).length;
+        phi *= (p - 1n) * (p ** BigInt(count - 1));
+      }
+      info.push(`φ(n) = ${phi}`);
+      D = modinv(E, phi);
+      info.push(`d = ${D}`);
+    }
+  }
+  const M = modpow(C, D, N);
+  const bytes = bigintToBytes(M);
+  const text = bytes.toString('utf8');
+  const latin = bytes.toString('latin1');
+  return {
+    report: `${info.join('\n')}\nm (عدد) = ${M}\nm (نص) = ${text}`,
+    evidence: `${text}\n${latin}\n${M}\n${bytes.toString('hex')}`,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Mersenne Twister (MT19937) state recovery (crypto category).        */
+/* 624 consecutive 32-bit outputs fully reveal the internal state, so  */
+/* every past/future output becomes predictable. Classic "insecure RNG"*/
+/* CTF. If a ciphertext is given, we XOR it with the recovered          */
+/* keystream (next outputs as bytes) to reveal the plaintext/flag.     */
+/* ------------------------------------------------------------------ */
+
+const MT_U32 = x => x >>> 0;
+function mtUntemper(y) {
+  y = MT_U32(y);
+  y ^= y >>> 18;
+  y ^= (y << 15) & 0xefc60000; y = MT_U32(y);
+  let t = y; for (let i = 0; i < 5; i++) t = MT_U32(y ^ ((t << 7) & 0x9d2c5680)); y = t;
+  let s = y; for (let i = 0; i < 3; i++) s = MT_U32(y ^ (s >>> 11)); y = s;
+  return MT_U32(y);
+}
+function mtTemper(y) {
+  y = MT_U32(y);
+  y ^= y >>> 11;
+  y ^= (y << 7) & 0x9d2c5680;
+  y ^= (y << 15) & 0xefc60000;
+  y ^= y >>> 18;
+  return MT_U32(y);
+}
+// Build a generator positioned right after `outputs` (recovered from the last 624).
+function mtCloneAfter(outputs) {
+  const block = outputs.slice(-624);
+  const mt = block.map(mtUntemper);
+  let idx = 624;
+  return function next() {
+    if (idx >= 624) {
+      for (let k = 0; k < 624; k++) {
+        const y = MT_U32((mt[k] & 0x80000000) | (mt[(k + 1) % 624] & 0x7fffffff));
+        mt[k] = MT_U32(mt[(k + 397) % 624] ^ (y >>> 1));
+        if (y & 1) mt[k] = MT_U32(mt[k] ^ 0x9908b0df);
+      }
+      idx = 0;
+    }
+    return mtTemper(mt[idx++]);
+  };
+}
+function parseUint32List(input) {
+  if (Array.isArray(input)) return input.map(v => MT_U32(Number(v)));
+  return String(input ?? '').match(/\d+/g)?.map(n => MT_U32(Number(n))) || [];
+}
+// Recover MT19937 and predict. args: { outputs, count=16, ciphertextHex }
+export function mt19937Solve({ outputs, count = 16, ciphertextHex } = {}) {
+  const list = parseUint32List(outputs);
+  if (list.length < 624) throw new Error(`يلزم 624 مخرَجاً متتالياً على الأقل لاستعادة حالة MT19937 (وجدت ${list.length}).`);
+  // Integrity: regenerating the recovered block must reproduce the given outputs.
+  const roundtrip = list.slice(-624).map(mtUntemper).map(mtTemper);
+  const ok = roundtrip.every((v, i) => v === MT_U32(list.slice(-624)[i]));
+  const nextGen = mtCloneAfter(list);
+  const n = Math.min(Math.max(parseInt(count, 10) || 16, 1), 2048);
+  const predicted = []; for (let i = 0; i < n; i++) predicted.push(nextGen());
+  const info = [
+    `عدد المخرجات المُعطاة: ${list.length} — ${ok ? '✔ استُعيدت الحالة بنجاح (MT19937)' : '⚠ فشل التحقق من الحالة'}`,
+    `القيمة التالية المتوقعة: ${predicted[0]} (0x${predicted[0].toString(16)})`,
+    `المخرجات التالية (${n}): ${predicted.slice(0, 16).join(', ')}${n > 16 ? ' …' : ''}`,
+  ];
+  // Byte views of the predicted keystream (both endiannesses) — a flag often lives here.
+  const le = Buffer.alloc(predicted.length * 4), be = Buffer.alloc(predicted.length * 4);
+  predicted.forEach((v, i) => { le.writeUInt32LE(v >>> 0, i * 4); be.writeUInt32BE(v >>> 0, i * 4); });
+  const lowBytes = Buffer.from(predicted.map(v => v & 0xff));
+  let xorText = '';
+  if (ciphertextHex && /^[0-9a-f\s]+$/i.test(String(ciphertextHex))) {
+    const ct = Buffer.from(String(ciphertextHex).replace(/\s+/g, ''), 'hex');
+    // Keystream = predicted outputs as little-endian bytes (most common convention).
+    const out = Buffer.alloc(ct.length);
+    for (let i = 0; i < ct.length; i++) out[i] = ct[i] ^ le[i % le.length];
+    xorText = out.toString('latin1');
+    info.push(`فك XOR للنص المشفّر بمفتاح المولّد: ${xorText.slice(0, 200)}`);
+  }
+  return {
+    report: info.join('\n'),
+    evidence: [predicted.join(','), le.toString('latin1'), be.toString('latin1'),
+      lowBytes.toString('latin1'), xorText].join('\n'),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Auto multi-layer decoder (encoding category).                       */
+/* Brute-forces chains of decoders until the flag appears — crushes    */
+/* "peel the layers" challenges without needing the model to guess.    */
+/* ------------------------------------------------------------------ */
+
+const AUTO_SCHEMES = ['base64', 'base64url', 'base32', 'base58', 'hex', 'url', 'rot13', 'rot47',
+  'atbash', 'binary', 'decimal', 'morse', 'reverse', 'ascii85', 'gzip', 'zlib'];
+const isPrintable = s => typeof s === 'string' && s.length > 0 && /^[\x09\x0a\x0d\x20-\x7e]*$/.test(s);
+
+export function autoDecode({ data, flagFormat, maxDepth = 5 } = {}) {
+  const re = buildFlagRegex(flagFormat);
+  const start = String(data ?? '').trim();
+  const direct = findFlag(start, re);
+  if (direct) return { report: `الفلاج موجود في المدخل مباشرة: ${direct}`, evidence: start };
+  const depth = Math.min(Math.max(parseInt(maxDepth, 10) || 5, 1), 6);
+  const seen = new Set();
+  const samples = [];
+  let frontier = [{ text: start, path: [] }];
+  for (let d = 0; d < depth; d++) {
+    const nextFrontier = [];
+    for (const node of frontier) {
+      for (const scheme of AUTO_SCHEMES) {
+        let out;
+        try { out = decode(scheme, node.text); } catch { continue; }
+        if (!out || out === node.text) continue;
+        const sig = out.slice(0, 200);
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        const path = [...node.path, scheme];
+        const hit = findFlag(out, re);
+        if (hit) return { report: `✔ سلسلة الفك: ${path.join(' → ')}\nالناتج: ${out.slice(0, 400)}`, evidence: `${hit}\n${out}` };
+        if (samples.length < 60) samples.push(`${path.join('→')}: ${out.slice(0, 80)}`);
+        if (isPrintable(out) && out.length <= 8000) nextFrontier.push({ text: out, path });
+      }
+    }
+    frontier = nextFrontier.slice(0, 800);
+    if (!frontier.length) break;
+  }
+  return {
+    report: `لم أجد الفلاج ضمن عمق ${depth}. جرّبت ${seen.size} ناتجاً. عيّنات:\n${samples.slice(0, 30).join('\n')}`,
+    evidence: samples.join('\n'),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* XOR toolkit (crypto category).                                      */
+/* ------------------------------------------------------------------ */
+
+function toBuf(data, dataHex) {
+  if (dataHex) return Buffer.from(String(dataHex).replace(/\s+/g, ''), 'hex');
+  return Buffer.from(String(data ?? ''), 'latin1');
+}
+function printableScore(buf) {
+  let s = 0;
+  for (const b of buf) {
+    if (b === 0x20 || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a)) s += 2;
+    else if (b >= 0x20 && b <= 0x7e) s += 1;
+    else if (b === 0x09 || b === 0x0a || b === 0x0d) s += 0;
+    else s -= 5;
+  }
+  return s;
+}
+// Single-byte XOR brute: finds the key that reveals the flag (or best printable).
+export function xorBrute({ data, dataHex, flagFormat } = {}) {
+  const re = buildFlagRegex(flagFormat);
+  const buf = toBuf(data, dataHex);
+  const hits = []; let best = { score: -1e9, key: 0, text: '' };
+  for (let k = 0; k < 256; k++) {
+    const out = Buffer.alloc(buf.length);
+    for (let i = 0; i < buf.length; i++) out[i] = buf[i] ^ k;
+    const s = out.toString('latin1');
+    const hit = findFlag(s, re);
+    if (hit) hits.push({ key: k, flag: hit, text: s });
+    const sc = printableScore(out);
+    if (sc > best.score) best = { score: sc, key: k, text: s };
+  }
+  if (hits.length)
+    return { report: `✔ XOR أحادي البايت: ${hits.map(h => `key=0x${h.key.toString(16).padStart(2,'0')} → ${h.flag}`).join('؛ ')}`,
+      evidence: hits.map(h => `${h.flag}\n${h.text}`).join('\n') };
+  return { report: `لم يُطابق أي مفتاح الصيغة. أفضل مفتاح (أكثر قابلية للقراءة) key=0x${best.key.toString(16).padStart(2,'0')}:\n${best.text.slice(0, 200)}`,
+    evidence: best.text };
+}
+// Known-plaintext: key = ciphertext XOR known plaintext (repeating).
+export function xorKnownPlain({ dataHex, data, known, flagFormat } = {}) {
+  const buf = toBuf(data, dataHex);
+  const kb = Buffer.from(String(known ?? ''), 'latin1');
+  if (!kb.length) throw new Error('أعطِ نصاً معلوماً (known) لاشتقاق المفتاح.');
+  const key = Buffer.alloc(kb.length);
+  for (let i = 0; i < kb.length; i++) key[i] = buf[i] ^ kb[i];
+  const out = Buffer.alloc(buf.length);
+  for (let i = 0; i < buf.length; i++) out[i] = buf[i] ^ key[i % key.length];
+  const re = buildFlagRegex(flagFormat);
+  const s = out.toString('latin1');
+  const hit = findFlag(s, re);
+  return { report: `المفتاح المُشتق: ${key.toString('latin1')} (hex ${key.toString('hex')})\nفك كامل: ${s.slice(0,200)}${hit ? `\n🏁 ${hit}` : ''}`, evidence: `${hit || ''}\n${s}\n${key.toString('latin1')}` };
+}
+// Repeating-key XOR: recover key length via normalized Hamming distance, then
+// solve each column as single-byte by printability. Also crib-drags the flag prefix.
+function hamming(a, b) { let d = 0; for (let i = 0; i < a.length; i++) { let x = a[i] ^ b[i]; while (x) { d += x & 1; x >>= 1; } } return d; }
+export function xorRepeating({ data, dataHex, flagFormat, keySize } = {}) {
+  const re = buildFlagRegex(flagFormat);
+  const buf = toBuf(data, dataHex);
+  if (buf.length < 4) throw new Error('بيانات قصيرة جداً.');
+  // Crib-drag: slide the flag-format prefix (e.g. "CTF{") to recover a key fragment.
+  const cribMatch = String(flagFormat || '').match(/^[A-Za-z0-9_]+\{?/);
+  const crib = cribMatch ? cribMatch[0].replace(/\{$/, '{') : 'flag{';
+  // Candidate key sizes.
+  const sizes = keySize ? [parseInt(keySize, 10)] : [];
+  if (!sizes.length) {
+    const scored = [];
+    for (let ks = 1; ks <= Math.min(40, buf.length >> 1); ks++) {
+      let total = 0, n = 0;
+      for (let i = 0; i + 2 * ks <= buf.length && n < 4; i += ks) { total += hamming(buf.subarray(i, i + ks), buf.subarray(i + ks, i + 2 * ks)) / ks; n++; }
+      if (n) scored.push([ks, total / n]);
+    }
+    scored.sort((a, b) => a[1] - b[1]);
+    sizes.push(...scored.slice(0, 5).map(s => s[0]));
+  }
+  for (const ks of sizes) {
+    if (!ks || ks < 1) continue;
+    const key = Buffer.alloc(ks);
+    for (let col = 0; col < ks; col++) {
+      let best = { score: -1e9, k: 0 };
+      const column = [];
+      for (let i = col; i < buf.length; i += ks) column.push(buf[i]);
+      const colBuf = Buffer.from(column);
+      for (let k = 0; k < 256; k++) {
+        const out = Buffer.alloc(colBuf.length);
+        for (let i = 0; i < colBuf.length; i++) out[i] = colBuf[i] ^ k;
+        const sc = printableScore(out);
+        if (sc > best.score) best = { score: sc, k };
+      }
+      key[col] = best.k;
+    }
+    const out = Buffer.alloc(buf.length);
+    for (let i = 0; i < buf.length; i++) out[i] = buf[i] ^ key[i % ks];
+    const s = out.toString('latin1');
+    const hit = findFlag(s, re);
+    if (hit) return { report: `✔ مفتاح متكرّر طوله ${ks}: "${key.toString('latin1')}"\n${s.slice(0, 300)}`, evidence: `${hit}\n${s}` };
+  }
+  // Crib-drag fallback: slide the known flag prefix; recover a key fragment at each
+  // offset, detect its repeating period, then decrypt aligned to that offset.
+  for (let off = 0; off + crib.length <= buf.length; off++) {
+    const frag = Buffer.alloc(crib.length);
+    for (let i = 0; i < crib.length; i++) frag[i] = buf[off + i] ^ crib.charCodeAt(i);
+    if (![...frag].every(b => b >= 0x20 && b <= 0x7e)) continue;
+    for (let p = 1; p <= crib.length; p++) {
+      let consistent = true;
+      for (let i = p; i < crib.length; i++) if (frag[i] !== frag[i - p]) { consistent = false; break; }
+      if (!consistent) continue;
+      const key = frag.subarray(0, p);
+      const out = Buffer.alloc(buf.length);
+      for (let i = 0; i < buf.length; i++) out[i] = buf[i] ^ key[(((i - off) % p) + p) % p];
+      const s = out.toString('latin1');
+      const hit = findFlag(s, re);
+      if (hit) return { report: `✔ crib-drag بطول ${p}: "${key.toString('latin1')}"\n${s.slice(0, 300)}`, evidence: `${hit}\n${s}` };
+    }
+  }
+  return { report: 'تعذّر كسر XOR المتكرّر آلياً. جرّب تحديد keySize يدوياً أو known-plaintext.', evidence: '' };
+}
+
+/* ------------------------------------------------------------------ */
+/* Classical ciphers (crypto category): Vigenère, Affine.              */
+/* ------------------------------------------------------------------ */
+
+export function vigenere({ data, key, flagFormat, mode = 'decrypt' } = {}) {
+  const text = String(data ?? '');
+  const re = buildFlagRegex(flagFormat);
+  if (key) {
+    const k = String(key).toLowerCase().replace(/[^a-z]/g, '');
+    if (!k) throw new Error('مفتاح Vigenère فارغ.');
+    let ki = 0;
+    const sign = mode === 'encrypt' ? 1 : -1;
+    const out = text.replace(/[A-Za-z]/g, ch => {
+      const base = ch <= 'Z' ? 65 : 97;
+      const shift = (k.charCodeAt(ki % k.length) - 97) * sign;
+      ki++;
+      return String.fromCharCode((ch.charCodeAt(0) - base + shift + 26) % 26 + base);
+    });
+    const hit = findFlag(out, re);
+    return { report: `Vigenère (${mode}, key=${k}):\n${out.slice(0, 300)}${hit ? `\n🏁 ${hit}` : ''}`, evidence: `${hit || ''}\n${out}` };
+  }
+  // No key: break via Index of Coincidence to guess length, then chi-squared per column.
+  const letters = text.toUpperCase().replace(/[^A-Z]/g, '');
+  if (letters.length < 20) throw new Error('نص قصير جداً لكسر Vigenère بلا مفتاح.');
+  const ENG = [8.2,1.5,2.8,4.3,12.7,2.2,2.0,6.1,7.0,0.15,0.77,4.0,2.4,6.7,7.5,1.9,0.095,6.0,6.3,9.1,2.8,0.98,2.4,0.15,2.0,0.074];
+  const icFor = len => {
+    let sum = 0;
+    for (let s = 0; s < len; s++) {
+      const col = []; for (let i = s; i < letters.length; i += len) col.push(letters.charCodeAt(i) - 65);
+      const f = new Array(26).fill(0); col.forEach(c => f[c]++);
+      let ic = 0; const n = col.length; if (n < 2) continue;
+      for (let c = 0; c < 26; c++) ic += f[c] * (f[c] - 1); ic /= n * (n - 1);
+      sum += ic;
+    }
+    return sum / len;
+  };
+  let bestLen = 1, bestDelta = 1e9;
+  for (let len = 1; len <= Math.min(20, letters.length >> 1); len++) {
+    const delta = Math.abs(icFor(len) - 0.0667);
+    if (delta < bestDelta) { bestDelta = delta; bestLen = len; }
+  }
+  const keyChars = [];
+  for (let s = 0; s < bestLen; s++) {
+    const col = []; for (let i = s; i < letters.length; i += bestLen) col.push(letters.charCodeAt(i) - 65);
+    let best = { chi: 1e18, shift: 0 };
+    for (let sh = 0; sh < 26; sh++) {
+      const f = new Array(26).fill(0); col.forEach(c => f[(c - sh + 26) % 26]++);
+      let chi = 0; for (let c = 0; c < 26; c++) { const e = ENG[c] / 100 * col.length; chi += (f[c] - e) ** 2 / (e || 1); }
+      if (chi < best.chi) best = { chi, shift: sh };
+    }
+    keyChars.push(String.fromCharCode(65 + best.shift));
+  }
+  const guessed = keyChars.join('').toLowerCase();
+  return vigenere({ data: text, key: guessed, flagFormat, mode: 'decrypt' });
+}
+export function affine({ data, flagFormat } = {}) {
+  const text = String(data ?? '');
+  const re = buildFlagRegex(flagFormat);
+  const coprime = [1,3,5,7,9,11,15,17,19,21,23,25];
+  const inv = a => { for (let x = 1; x < 26; x++) if ((a * x) % 26 === 1) return x; return 1; };
+  const hits = []; let best = { score: -1e9, text: '', a: 1, b: 0 };
+  for (const a of coprime) {
+    const ai = inv(a);
+    for (let b = 0; b < 26; b++) {
+      const out = text.replace(/[A-Za-z]/g, ch => { const base = ch <= 'Z' ? 65 : 97; return String.fromCharCode((ai * ((ch.charCodeAt(0) - base) - b + 260)) % 26 + base); });
+      const hit = findFlag(out, re);
+      if (hit) hits.push({ a, b, flag: hit, text: out });
+      const sc = printableScore(Buffer.from(out, 'latin1'));
+      if (sc > best.score) best = { score: sc, text: out, a, b };
+    }
+  }
+  if (hits.length) return { report: `✔ Affine: ${hits.map(h => `a=${h.a},b=${h.b} → ${h.flag}`).join('؛ ')}`, evidence: hits.map(h => `${h.flag}\n${h.text}`).join('\n') };
+  return { report: `لا تطابق. أفضل تخمين a=${best.a},b=${best.b}:\n${best.text.slice(0, 200)}`, evidence: best.text };
+}
+
+/* ------------------------------------------------------------------ */
+/* JWT (web/crypto): decode, alg=none forge, weak-secret brute.        */
+/* ------------------------------------------------------------------ */
+
+const b64urlDecode = s => Buffer.from(String(s).replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, ''), 'base64').toString('utf8');
+const b64url = buf => Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const JWT_SECRETS = ['secret','password','123456','key','jwt','admin','changeme','your-256-bit-secret','secretkey','s3cr3t','private','token','test','flag'];
+export function jwtTool({ token, secrets } = {}) {
+  const t = String(token || '').trim();
+  const parts = t.split('.');
+  if (parts.length < 2) throw new Error('رمز JWT غير صالح (يجب 3 أجزاء مفصولة بنقاط).');
+  let header, payload;
+  try { header = b64urlDecode(parts[0]); payload = b64urlDecode(parts[1]); } catch { throw new Error('تعذّر فك ترويسة/حمولة JWT.'); }
+  const lines = [`[header] ${header}`, `[payload] ${payload}`];
+  // alg=none forgery (a classic bypass).
+  const noneHeader = b64url('{"alg":"none","typ":"JWT"}');
+  lines.push(`تزوير alg=none: ${noneHeader}.${parts[1]}.`);
+  // Brute HS256 secret.
+  const list = [...(Array.isArray(secrets) ? secrets.map(String) : String(secrets || '').split(/[\s,]+/).filter(Boolean)), ...JWT_SECRETS];
+  let found = null;
+  const signingInput = `${parts[0]}.${parts[1]}`;
+  for (const sec of list) {
+    const sig = b64url(createHmac('sha256', sec).update(signingInput).digest());
+    if (parts[2] && sig === parts[2]) { found = sec; break; }
+  }
+  if (found) lines.push(`🔑 السر الضعيف لتوقيع HS256: "${found}"`);
+  return { report: lines.join('\n'), evidence: `${header}\n${payload}` };
+}
+
+/* ------------------------------------------------------------------ */
+/* Hash cracking (crypto): identify + dictionary for md5/sha1/sha256.  */
+/* ------------------------------------------------------------------ */
+
+const COMMON_WORDS = ['password','123456','admin','letmein','qwerty','root','toor','flag','secret','welcome','monkey','dragon','test','hello','abc123','iloveyou','000000','password1','1234','pass','ctf'];
+export function hashCrack({ hash, wordlist, flagFormat } = {}) {
+  const h = String(hash || '').trim().toLowerCase().replace(/^0x/, '');
+  const algByLen = { 32: 'md5', 40: 'sha1', 64: 'sha256', 128: 'sha512' };
+  const alg = algByLen[h.length];
+  if (!alg) throw new Error(`طول الهاش (${h.length}) لا يطابق md5/sha1/sha256/sha512.`);
+  const words = [...(Array.isArray(wordlist) ? wordlist.map(String) : String(wordlist || '').split(/[\s,\n]+/).filter(Boolean)), ...COMMON_WORDS];
+  for (const w of [...new Set(words)]) {
+    if (createHash(alg).update(w).digest('hex') === h) {
+      const re = buildFlagRegex(flagFormat); const hit = findFlag(w, re);
+      return { report: `✔ ${alg}("${w}") = الهاش. النص الأصلي: ${w}${hit ? `\n🏁 ${hit}` : ''}`, evidence: `${hit || ''}\n${w}` };
+    }
+  }
+  return { report: `لم يُكسر ${alg} بالقائمة (${words.length} كلمة). زوّدني بقائمة كلمات أكبر (wordlist).`, evidence: '' };
+}
+
+/* ------------------------------------------------------------------ */
+/* File / forensics analysis                                           */
+/* ------------------------------------------------------------------ */
+
+const MAGIC = [
+  [[0x89,0x50,0x4e,0x47], 'PNG image'], [[0xff,0xd8,0xff], 'JPEG image'],
+  [[0x47,0x49,0x46,0x38], 'GIF image'], [[0x50,0x4b,0x03,0x04], 'ZIP / Office / JAR'],
+  [[0x50,0x4b,0x05,0x06], 'ZIP (empty)'], [[0x25,0x50,0x44,0x46], 'PDF document'],
+  [[0x7f,0x45,0x4c,0x46], 'ELF executable'], [[0x4d,0x5a], 'DOS/PE executable'],
+  [[0x1f,0x8b], 'GZIP stream'], [[0x42,0x5a,0x68], 'BZIP2 stream'],
+  [[0x37,0x7a,0xbc,0xaf], '7-Zip archive'], [[0x52,0x61,0x72,0x21], 'RAR archive'],
+  [[0x75,0x73,0x74,0x61,0x72], 'TAR archive'], [[0x49,0x49,0x2a,0x00], 'TIFF image'],
+  [[0x4f,0x67,0x67,0x53], 'OGG media'], [[0x52,0x49,0x46,0x46], 'RIFF (WAV/AVI)'],
+  [[0xca,0xfe,0xba,0xbe], 'Java class / Mach-O'], [[0x43,0x57,0x53], 'SWF (compressed)'],
+];
+// Signatures worth flagging when they appear *inside* a file (embedded / appended).
+const EMBED_SIG = [
+  [[0x50,0x4b,0x03,0x04], 'ZIP'], [[0x89,0x50,0x4e,0x47], 'PNG'], [[0xff,0xd8,0xff], 'JPEG'],
+  [[0x1f,0x8b,0x08], 'GZIP'], [[0x42,0x5a,0x68], 'BZIP2'], [[0x25,0x50,0x44,0x46], 'PDF'],
+  [[0x37,0x7a,0xbc,0xaf], '7Z'], [[0x52,0x61,0x72,0x21], 'RAR'],
+];
+
+function startsWith(buf, sig, at = 0) {
+  if (at + sig.length > buf.length) return false;
+  for (let i = 0; i < sig.length; i++) if (buf[at + i] !== sig[i]) return false;
+  return true;
+}
+
+export function extractStrings(buf, min = 4) {
+  const out = []; let cur = '';
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i];
+    if (b >= 0x20 && b <= 0x7e) { cur += String.fromCharCode(b); }
+    else { if (cur.length >= min) out.push(cur); cur = ''; }
+  }
+  if (cur.length >= min) out.push(cur);
+  return out;
+}
+
+// Analyze a raw file buffer. Returns a human-readable report plus the full
+// strings dump (used as evidence so a flag inside the file can be verified).
+export function analyzeFile(buf, flagRegex, filename = 'upload') {
+  if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
+  const lines = [`الملف: ${filename} — الحجم: ${buf.length} بايت`];
+  const kind = MAGIC.find(([sig]) => startsWith(buf, sig));
+  lines.push(`النوع (من magic bytes): ${kind ? kind[1] : 'غير معروف'}`);
+  lines.push(`أول 32 بايت (hex): ${buf.subarray(0, 32).toString('hex').replace(/(..)/g, '$1 ').trim()}`);
+
+  // Embedded / appended signatures (classic stego: a ZIP/PNG tacked onto an image).
+  const embeds = [];
+  const scanLen = Math.min(buf.length, 4 * 1024 * 1024);
+  for (const [sig, name] of EMBED_SIG) {
+    for (let i = 1; i + sig.length <= scanLen; i++) {
+      if (startsWith(buf, sig, i)) { embeds.push(`${name} @ offset ${i} (0x${i.toString(16)})`); break; }
+    }
+  }
+  lines.push(embeds.length ? `توقيعات مدمجة/مُلحقة: ${embeds.join('; ')}` : 'لا توجد توقيعات ملفات مدمجة ظاهرة.');
+
+  // PNG: data appended after IEND is a very common hiding spot.
+  if (kind && kind[1].startsWith('PNG')) {
+    const iend = buf.indexOf(Buffer.from([0x49,0x45,0x4e,0x44,0xae,0x42,0x60,0x82]));
+    if (iend !== -1 && iend + 8 < buf.length)
+      lines.push(`⚠ توجد ${buf.length - iend - 8} بايت بعد نهاية PNG (IEND) — غالباً بيانات مخفية.`);
+  }
+
+  const strings = extractStrings(buf, 4);
+  const flagHits = strings.filter(s => findFlag(s, flagRegex));
+  if (flagHits.length) lines.push(`🏁 سلاسل مطابقة لصيغة الـflag: ${flagHits.slice(0, 5).join(' | ')}`);
+  const interesting = strings.filter(s => /(flag|ctf|key|secret|pass|pwd|token|http|BEGIN|xxd|base64)/i.test(s) && s.length <= 200);
+  lines.push(`عدد السلاسل المقروءة: ${strings.length}. مقتطفات مثيرة للاهتمام:`);
+  lines.push(interesting.slice(0, 40).join('\n') || '(لا شيء بارز)');
+
+  const fullStrings = strings.join('\n');
+  return {
+    report: lines.join('\n'),
+    evidence: `${flagHits.join('\n')}\n${fullStrings}`.slice(0, EVIDENCE_CAP),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* autoSolve — the "throw everything at it" engine.                    */
+/* Fingerprints the input and runs every applicable deterministic      */
+/* attack by itself, so most crypto/encoding/forensics challenges are  */
+/* solved with zero help from the model. Returns the first real flag.  */
+/* ------------------------------------------------------------------ */
+
+const pick = (text, reg) => { const m = String(text).match(reg); return m ? m[1] : null; };
+
+export function autoSolve({ data = '', file = null, flagFormat } = {}) {
+  const re = buildFlagRegex(flagFormat);
+  const fmt = re.source;
+  const text = String(data || '');
+  const tried = [];
+  const run = (name, fn) => {
+    try {
+      const r = fn() || {};
+      const hit = findFlag(r.evidence || '', re) || findFlag(r.report || '', re);
+      tried.push(name + (hit ? ' ✔' : ''));
+      return hit;
+    } catch (err) { tried.push(`${name} ✗(${String(err?.message || err).slice(0, 36)})`); return null; }
+  };
+  const done = (flag, method) => ({ solved: true, flag, method,
+    report: `🏁 autoSolve حلّ التحدي عبر [${method}]: ${flag}\nجرّب: ${tried.join(', ')}`, evidence: `${flag}\n(method:${method})` });
+
+  // 0. Flag already present verbatim.
+  let hit = findFlag(text, re); if (hit) return done(hit, 'direct');
+
+  // 1. RSA — detect n/e/c (decimal or hex), or multiple moduli for broadcast.
+  const n = pick(text, /\bn\s*[=:]\s*(0x[0-9a-f]+|\d{3,})/i);
+  const e = pick(text, /\be\s*[=:]\s*(0x[0-9a-f]+|\d+)/i);
+  const c = pick(text, /\bc\s*[=:]\s*(0x[0-9a-f]+|\d{3,})/i);
+  const ctHex = pick(text, /(?:ct|cipher(?:text)?)\s*[=:]?\s*["']?([0-9a-f]{8,})/i);
+  if (n && c) { hit = run('rsa', () => rsaSolve({ n, e, c })); if (hit) return done(hit, 'rsa'); }
+
+  // 2. MT19937 — 624+ consecutive 32-bit integers (+ optional ciphertext).
+  const ints = (text.match(/\b\d{1,10}\b/g) || []).map(Number).filter(x => x >= 0 && x <= 0xffffffff);
+  if (ints.length >= 624) { hit = run('mt19937', () => mt19937Solve({ outputs: ints, count: 32, ciphertextHex: ctHex })); if (hit) return done(hit, 'mt19937'); }
+
+  // 3. JWT.
+  const jwt = text.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/);
+  if (jwt) { hit = run('jwt', () => jwtTool({ token: jwt[0] })); if (hit) return done(hit, 'jwt'); }
+
+  // 4. Hash → dictionary.
+  const hsh = text.match(/\b[0-9a-f]{32}\b|\b[0-9a-f]{40}\b|\b[0-9a-f]{64}\b|\b[0-9a-f]{128}\b/i);
+  if (hsh) { hit = run('hash', () => hashCrack({ hash: hsh[0], flagFormat: fmt })); if (hit) return done(hit, 'hash'); }
+
+  // 5. Auto multi-layer decode — on the whole text and each sizable token.
+  const tokens = [text.trim(), ...text.split(/[\s,]+/).filter(t => t.length >= 8)].slice(0, 25);
+  for (const tok of [...new Set(tokens)]) {
+    hit = run('auto_decode', () => autoDecode({ data: tok, flagFormat: fmt, maxDepth: 4 })); if (hit) return done(hit, 'auto_decode');
+  }
+
+  // 6. XOR on hex / raw blobs.
+  const hexBlob = (text.match(/\b[0-9a-f]{16,}\b/i) || [])[0];
+  if (hexBlob) {
+    hit = run('xor-brute', () => xorBrute({ dataHex: hexBlob, flagFormat: fmt })); if (hit) return done(hit, 'xor-brute');
+    hit = run('xor-repeating', () => xorRepeating({ dataHex: hexBlob, flagFormat: fmt })); if (hit) return done(hit, 'xor-repeating');
+  }
+  hit = run('xor-brute-raw', () => xorBrute({ data: text, flagFormat: fmt })); if (hit) return done(hit, 'xor-brute');
+  hit = run('xor-repeating-raw', () => xorRepeating({ data: text, flagFormat: fmt })); if (hit) return done(hit, 'xor-repeating');
+
+  // 7. Classical ciphers.
+  hit = run('vigenere', () => vigenere({ data: text, flagFormat: fmt })); if (hit) return done(hit, 'vigenere');
+  hit = run('affine', () => affine({ data: text, flagFormat: fmt })); if (hit) return done(hit, 'affine');
+
+  // 8. File forensics (strings / embedded data) + auto_decode of readable strings.
+  if (file) {
+    hit = run('analyze_file', () => analyzeFile(Buffer.isBuffer(file) ? file : Buffer.from(file), re)); if (hit) return done(hit, 'analyze_file');
+    try {
+      for (const s of extractStrings(Buffer.isBuffer(file) ? file : Buffer.from(file), 8).slice(0, 200)) {
+        hit = findFlag(s, re) || findFlag(autoDecode({ data: s, flagFormat: fmt, maxDepth: 3 }).evidence || '', re);
+        if (hit) { tried.push('file+auto_decode ✔'); return done(hit, 'file+auto_decode'); }
+      }
+    } catch { /* ignore */ }
+  }
+
+  return { solved: false, flag: null,
+    report: `autoSolve لم يجد flag تلقائياً. جرّب: ${tried.join(', ') || '(لا شيء مطابق)'}.\nاستخدم أدوات محدّدة يدوياً حسب نوع التحدي.`,
+    evidence: tried.join('\n') };
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP tool (web category)                                            */
+/* ------------------------------------------------------------------ */
+
+function safeHeaders(h) {
+  const out = {};
+  if (h && typeof h === 'object') {
+    for (const [k, v] of Object.entries(h)) {
+      if (!/^[\x21-\x7e]+$/.test(k)) continue;
+      if (/^(host|content-length|connection|transfer-encoding)$/i.test(k)) continue;
+      out[k] = String(v).slice(0, 2000);
+    }
+  }
+  return out;
+}
+
+export async function httpRequest({ url, method = 'GET', headers, body, baseUrl } = {}) {
+  let target;
+  try { target = new URL(String(url), baseUrl || undefined); }
+  catch { throw new Error(`رابط غير صالح: ${String(url).slice(0, 120)}`); }
+  if (!/^https?:$/.test(target.protocol)) throw new Error('يُسمح فقط بـ http/https.');
+  const m = String(method || 'GET').toUpperCase();
+  if (!['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'].includes(m)) throw new Error(`طريقة غير مدعومة: ${m}`);
+  const init = { method: m, headers: safeHeaders(headers), redirect: 'manual', signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) };
+  if (body != null && !['GET','HEAD'].includes(m)) init.body = typeof body === 'string' ? body : JSON.stringify(body);
+  const res = await fetch(target, init);
+  const buf = Buffer.from(await res.arrayBuffer());
+  const bodyText = buf.subarray(0, HTTP_MAX_BODY).toString('utf8');
+  const headerLines = [...res.headers.entries()].map(([k, v]) => `${k}: ${v}`).join('\n');
+  const truncated = buf.length > HTTP_MAX_BODY ? `\n…(الجسم مقطوع عند ${HTTP_MAX_BODY} بايت من أصل ${buf.length})` : '';
+  const report = `HTTP ${res.status} ${res.statusText} — ${m} ${target.href}\n` +
+    `[الترويسات]\n${headerLines}\n[الجسم]\n${bodyText}${truncated}`;
+  return { status: res.status, headers: headerLines, body: bodyText, report, evidence: `${headerLines}\n${bodyText}` };
+}
+
+/* ------------------------------------------------------------------ */
+/* The agent loop                                                      */
+/* ------------------------------------------------------------------ */
+
+export const CTF_SYSTEM_PROMPT = [
+  'أنت "Reasonix CTF Agent" — وكيل يحل تحديات CTF على أهداف مصرَّح بها فقط (مختبرات/مسابقات).',
+  'تعمل بحلقة خطوة-بخطوة: في كل خطوة تُرجع كائن JSON واحداً فقط يصف الأداة التالية التي تريد تشغيلها، ثم تتلقى نتيجتها الحقيقية وتقرر الخطوة التالية.',
+  'لا تكتب أي نص خارج JSON. لا تضع أسوار شيفرة (```), فقط JSON خام.',
+  'مهم: البيانات الكاملة للتحدي (الملاحظات/الملف) متاحة للأدوات داخل الخادم حتى لو ظهرت لك مقصوصة. لذلك للبيانات الضخمة (مثل مصفوفة 624 عدداً لـ MT19937) **لا تحاول نسخها بنفسك** — استدعِ {"action":"solve","args":{}} وسيعمل على المدخل كاملاً.',
+  'الأدوات المتاحة (action):',
+  '• {"thought":"...","action":"solve","args":{}} — **ابدأ دائماً بهذه.** محرّك شامل يبصم المدخل ويجرّب كل الهجمات الحتمية المناسبة تلقائياً (RSA بكل هجماته، MT19937، فك متعدّد الطبقات، XOR، Vigenère/Affine، JWT، هاش، تحليل الملف) على البيانات الكاملة ويعيد الـflag إن وُجد. إن لم ينجح، انتقل لأداة محدّدة.',
+  '• {"thought":"...","action":"http","args":{"url":"...","method":"GET","headers":{},"body":""}} — يرسل طلب HTTP حقيقي للهدف (SQLi/XSS/IDOR/LFI/auth…). استخدم عناوين نسبية أو كاملة.',
+  '• {"thought":"...","action":"decode","args":{"scheme":"base64|base64url|base32|hex|url|rot13|rotn|rot47|atbash|binary|decimal|morse|reverse|xor|gzip|zlib|ascii85","data":"...","key":"(لـ xor/rotn)"}} — فك ترميز/تشفير حتمي.',
+  '• {"thought":"...","action":"rsa","args":{"n":"...","e":"...","c":"...","d":"(اختياري إذا كان d معروفاً)"}} — يحل RSA النصّي: يحلّل n إلى عوامله (Trial/Fermat/Pollard-rho)، يحسب d، ويفك c إلى النص الأصلي. استخدمه فوراً متى رأيت قيم n و e و c. تقبل الأرقام بصيغة عشرية أو 0x… . يجرّب تلقائياً **هجوم Wiener** (ينفع حتى مع n بحجم 1024-bit إذا كان e كبيراً/قريباً من n أي d صغير) ثم تحليل العوامل. إن كان n ضخماً وغير قابل للكسر بهذه الطرق سيُبلغك بصدق أنه تعذّر.',
+  '• {"thought":"...","action":"mt19937","args":{"outputs":"قائمة الأعداد أو نص يحوي 624+ عدداً","count":16,"ciphertextHex":"(اختياري)"}} — يكسر مولّد Mersenne Twister: يستعيد الحالة من 624 مخرَجاً متتالياً ويتنبّأ بالمخرجات التالية (وإن أعطيته ciphertextHex يفك XOR به). استخدمه فوراً متى رأيت قائمة طويلة (≥624) من أعداد 32-بت.',
+  '• {"thought":"...","action":"auto_decode","args":{"data":"السلسلة المشفّرة"}} — فكّاك تلقائي متعدّد الطبقات: يجرّب كل تسلسلات الترميز (base64/base32/hex/url/rot/atbash/binary/decimal/morse/reverse/ascii85/gzip/zlib) حتى عمق 6 ويعيد السلسلة التي تُظهر الفلاج. **ابدأ به دائماً لأي تحدي ترميز/تشفير نصّي** قبل المحاولة اليدوية.',
+  '• {"thought":"...","action":"xor","args":{"mode":"brute|repeating|known","dataHex":"...","data":"...","known":"(لـ known)","keySize":"(اختياري)"}} — أدوات XOR: brute لمفتاح بايت واحد، repeating لكسر مفتاح متكرّر آلياً (Hamming + تحليل أعمدة + crib-drag بصيغة الفلاج)، known لاشتقاق المفتاح من نص معلوم.',
+  '• {"thought":"...","action":"vigenere","args":{"data":"...","key":"(اختياري؛ بدونه يكسره آلياً)"}} — شيفرة Vigenère: فكّ بمفتاح، أو كسر بلا مفتاح عبر IC + تحليل تردّد.',
+  '• {"thought":"...","action":"affine","args":{"data":"..."}} — يكسر شيفرة Affine بتجربة كل المفاتيح الصالحة.',
+  '• {"thought":"...","action":"rsa","args":{...}} — بالإضافة للأساسي، يدعم: الجذر التكعيبي (e صغير)، المعامل المشترك (e2,c2)، العامل المشترك (n2)، وHåstad (n و c كمصفوفات/قوائم).',
+  '• {"thought":"...","action":"jwt","args":{"token":"xxx.yyy.zzz","secrets":"(اختياري)"}} — يفك JWT، يقترح تزوير alg=none، ويخمّن سر HS256 الضعيف.',
+  '• {"thought":"...","action":"hash","args":{"hash":"md5/sha1/sha256 hex","wordlist":"(اختياري)"}} — يحدّد نوع الهاش ويكسره بقاموس.',
+  '• {"thought":"...","action":"analyze_file","args":{}} — يحلل الملف المرفوع (strings، magic bytes، ملفات مدمجة، بيانات ملحقة). استخدمه مرة إذا رُفع ملف.',
+  '• {"thought":"...","action":"scan","args":{}} — يشغّل فاحص المنصة على الهدف (استطلاع + اكتشاف ثغرات) ويعيد ملخصاً. مفيد للبداية في تحديات الويب.',
+  '• {"thought":"...","action":"search","args":{"pattern":"regex"}} — يبحث بتعبير نمطي داخل كل الأدلة المجمّعة حتى الآن.',
+  '• {"thought":"...","action":"submit","args":{"flag":"الـflag"}} — أعلن الـflag النهائي. لن يُقبل إلا إذا طابق الصيغة المطلوبة وظهر فعلاً داخل الأدلة المجمّعة.',
+  '• {"thought":"...","action":"give_up","args":{"reason":"..."}} — إذا استحال التقدم، اشرح السبب بصدق وما جربته.',
+  'قواعد صارمة: لا تختلق flag أبداً؛ يجب أن يأتي من أدلة حقيقية جمعتها الأدوات. إذا فشلت أداة، اقرأ الخطأ وجرّب مدخلاً مختلفاً. فكّر بمنهجية: استطلع، كوّن فرضية، اختبرها بأداة، لاحظ، كرّر.',
+  'للتشفير: جرّب عدة مخططات بالتسلسل (base64 ثم hex ثم rot13…). للويب: جرّب حقن المعاملات، تجاوز المصادقة، IDOR، LFI، كشف المسارات. للملفات: حلّل أولاً ثم فك أي بيانات مدمجة.',
+  'الطبقات المتعددة: كثير من تحديات التشفير مغلّفة بأكثر من طبقة. إذا أعطتك أداة decode نصاً مقروءاً لكنه ليس الـflag النهائي، لا تستسلم — مرّر هذا الناتج نفسه إلى decode مرة أخرى بمخطط آخر.',
+  'تلميح مهم جداً: إذا كان الناتج المفكوك على شكل «بادئة{...}» (فيه أقواس {} مثل صيغة الـflag) لكن البادئة لا تطابق الصيغة المطلوبة، فالبادئة غالباً مُزاحة بشيفرة تبديل كلاسيكية. طبّق على هذا الناتج: rot13 أولاً، ثم جرّب rotn بكل قيم key من 1 إلى 25، ثم atbash — واحدة منها ستصحّح البادئة. مثال: «PGS{...}» هي «CTF{...}» بعد ROT13، و«synt{...}» هي «flag{...}» بعد ROT13.',
+].join('\n');
+
+function buildTurnText({ target, flagFormat, notes, hasFile, scanSummary }) {
+  const parts = [
+    `【تحدٍّ CTF على هدف مصرَّح به】`,
+    target ? `الهدف: ${target}` : 'الهدف: (لا يوجد URL — التحدي قائم على ملف/نص)',
+    `صيغة الـflag المطلوبة: ${flagFormat || '(افتراضي) flag{...} / CTF{...}'}`,
+    hasFile ? 'مرفق: ملف تم رفعه — استخدم analyze_file لفحصه.' : '',
+    notes ? `ملاحظات/معطيات التحدي:\n${String(notes).slice(0, 4000)}` : '',
+    scanSummary ? `ملخص فحص سابق متاح:\n${String(scanSummary).slice(0, 3000)}` : '',
+    'ابدأ الآن. أعِد خطوتك الأولى ككائن JSON واحد فقط.',
+  ].filter(Boolean);
+  return parts.join('\n');
+}
+
+// Pull the first well-formed JSON object out of a model reply.
+export function parseAction(text) {
+  if (typeof text !== 'string') return null;
+  let s = text.trim().replace(/^```(?:json)?/i, '').replace(/```$/,'').trim();
+  const start = s.indexOf('{');
+  if (start === -1) return null;
+  // Walk braces honoring strings/escapes so we stop at the matching close.
+  let depth = 0, inStr = false, esc = false;
+  for (let i = start; i < s.length; i++) {
+    const c = s[i];
+    if (esc) { esc = false; continue; }
+    if (c === '\\') { esc = true; continue; }
+    if (c === '"') inStr = !inStr;
+    else if (!inStr && c === '{') depth++;
+    else if (!inStr && c === '}') { depth--; if (depth === 0) {
+      try { return JSON.parse(s.slice(start, i + 1)); } catch { return null; }
+    } }
+  }
+  return null;
+}
+
+/* Runs one tool and returns { observation, evidence }. Pure dispatch; all guards
+   live in the individual tools. `ctx` carries target/file/scan hooks. */
+async function runTool(action, args, ctx) {
+  switch (action) {
+    case 'http': {
+      const r = await httpRequest({ ...args, baseUrl: ctx.target || undefined });
+      return { observation: r.report, evidence: r.evidence };
+    }
+    case 'decode': {
+      const out = decode(args?.scheme, args?.data, args?.key);
+      return { observation: `فك (${args?.scheme}) →\n${out.slice(0, OBS_TEXT_CAP)}`, evidence: out };
+    }
+    case 'rsa': {
+      const r = rsaSolve(args || {});
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'mt19937': case 'mt': {
+      const r = mt19937Solve(args || {});
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'auto_decode': case 'autodecode': {
+      const r = autoDecode({ flagFormat: ctx.flagRegex?.source, ...args });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'solve': case 'auto': {
+      const r = autoSolve({ data: args?.data ?? ctx.autoText ?? '', file: ctx.file, flagFormat: ctx.flagRegex?.source });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'xor': {
+      const a = { flagFormat: ctx.flagRegex?.source, ...args };
+      const mode = String(args?.mode || '').toLowerCase();
+      const r = mode === 'repeating' ? xorRepeating(a)
+        : mode === 'known' ? xorKnownPlain(a)
+        : xorBrute(a);
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'vigenere': {
+      const r = vigenere({ flagFormat: ctx.flagRegex?.source, ...args });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'affine': {
+      const r = affine({ flagFormat: ctx.flagRegex?.source, ...args });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'jwt': {
+      const r = jwtTool(args || {});
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'hash': case 'hash_crack': {
+      const r = hashCrack({ flagFormat: ctx.flagRegex?.source, ...args });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'analyze_file': {
+      if (!ctx.file) return { observation: 'لا يوجد ملف مرفوع لهذا التحدي.', evidence: '' };
+      const r = analyzeFile(ctx.file, ctx.flagRegex, ctx.filename);
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'scan': {
+      if (!ctx.scan) return { observation: 'الفحص غير متاح في هذه البيئة.', evidence: '' };
+      const summary = await ctx.scan(ctx.target);
+      return { observation: String(summary).slice(0, OBS_TEXT_CAP), evidence: String(summary) };
+    }
+    case 'search': {
+      let re; try { re = new RegExp(String(args?.pattern || '').slice(0, 300), 'gi'); }
+      catch { return { observation: 'نمط regex غير صالح.', evidence: '' }; }
+      const hits = [...ctx.evidence().matchAll(re)].slice(0, 40).map(m => m[0]);
+      re.lastIndex = 0;
+      return { observation: hits.length ? `مطابقات (${hits.length}):\n${hits.join('\n')}` : 'لا مطابقات في الأدلة.', evidence: '' };
+    }
+    default:
+      return { observation: `أداة غير معروفة: ${action}`, evidence: '' };
+  }
+}
+
+/*
+ * Solve one CTF challenge.
+ *   opts.callModel(messages) -> Promise<{ ok, text, error }>  (provider-neutral)
+ *   opts.target, opts.flagFormat, opts.notes, opts.file (Buffer|null), opts.filename
+ *   opts.scan(target) -> Promise<string>   (optional)
+ *   opts.maxSteps, opts.onStep(stepObj)     (optional)
+ * Returns { solved, flag, steps:[...], reason }.
+ */
+export async function solveCtf(opts = {}) {
+  const flagRegex = buildFlagRegex(opts.flagFormat);
+  const maxSteps = Math.min(Math.max(parseInt(opts.maxSteps, 10) || CTF_MAX_STEPS_DEFAULT, 1), CTF_MAX_STEPS_CAP);
+  const file = Buffer.isBuffer(opts.file) ? opts.file : (opts.file ? Buffer.from(opts.file) : null);
+  let evidencePool = '';
+  // Full, untruncated challenge text for deterministic tools (the model only ever
+  // sees a bounded slice, so big inputs like a 624-int MT19937 leak must reach the
+  // tools this way, not by the model relaying them).
+  const autoText = [opts.notes || '', opts.target || ''].filter(Boolean).join('\n');
+  const ctx = {
+    target: opts.target || '', file, filename: opts.filename || 'upload', flagRegex,
+    autoText,
+    scan: typeof opts.scan === 'function' ? opts.scan : null,
+    evidence: () => evidencePool,
+  };
+  const addEvidence = chunk => {
+    if (!chunk) return;
+    evidencePool = (evidencePool + '\n' + String(chunk)).slice(-EVIDENCE_CAP);
+  };
+  const steps = [];
+  const emit = step => { steps.push(step); if (typeof opts.onStep === 'function') { try { opts.onStep(step); } catch { /* ignore */ } } };
+
+  // Step 0: throw the whole deterministic arsenal at the full input before spending
+  // any model turns. Solves most crypto/encoding/forensics challenges outright, and
+  // sidesteps the model's input-size limit entirely.
+  if (autoText || file) {
+    try {
+      const auto = autoSolve({ data: autoText, file, flagFormat: opts.flagFormat });
+      addEvidence(auto.evidence);
+      emit({ type: 'action', action: 'solve', thought: 'فحص تلقائي شامل للمدخل', observation: String(auto.report).slice(0, OBS_TEXT_CAP) });
+      if (auto.solved && auto.flag && findFlag(auto.flag, flagRegex)) {
+        emit({ type: 'flag', thought: `حُلّ تلقائياً عبر ${auto.method}`, message: auto.flag });
+        return { solved: true, flag: auto.flag, steps, reason: 'auto-solved' };
+      }
+    } catch (err) {
+      emit({ type: 'thought', message: `autoSolve تعذّر: ${String(err?.message || err).slice(0, 120)}` });
+    }
+  }
+
+  const messages = [{ role: 'user', content: buildTurnText({
+    target: opts.target, flagFormat: opts.flagFormat, notes: opts.notes,
+    hasFile: Boolean(file), scanSummary: opts.scanSummary,
+  }) }];
+
+  for (let i = 0; i < maxSteps; i++) {
+    const reply = await opts.callModel(messages);
+    if (!reply || !reply.ok) {
+      emit({ type: 'error', message: `تعذّر رد المزود: ${reply?.error || 'غير معروف'}` });
+      return { solved: false, flag: null, steps, reason: 'provider-error' };
+    }
+    const action = parseAction(reply.text);
+    if (!action || !action.action) {
+      // Nudge the model back to strict JSON, once per malformed reply.
+      emit({ type: 'thought', message: '(رد غير منسّق — إعادة توجيه للنموذج)', raw: String(reply.text).slice(0, 400) });
+      messages.push({ role: 'assistant', content: String(reply.text).slice(0, 2000) });
+      messages.push({ role: 'user', content: 'ردك لم يكن JSON صالحاً. أعِد خطوتك ككائن JSON واحد فقط بالشكل {"thought":"...","action":"...","args":{...}} دون أي نص آخر.' });
+      continue;
+    }
+
+    const { action: name, args = {}, thought = '' } = action;
+
+    if (name === 'submit') {
+      const claimed = String(args.flag || '').trim();
+      const matchesFormat = Boolean(findFlag(claimed, flagRegex)) || Boolean(flagRegex.test(claimed));
+      flagRegex.lastIndex = 0;
+      const inEvidence = claimed && evidencePool.includes(claimed);
+      if (matchesFormat && inEvidence) {
+        emit({ type: 'flag', thought, message: claimed });
+        return { solved: true, flag: claimed, steps, reason: 'verified' };
+      }
+      // Honesty gate: reject an unverified flag and push the agent to keep working.
+      const why = !claimed ? 'لم تُرسل أي قيمة.'
+        : !matchesFormat ? 'لا يطابق صيغة الـflag المطلوبة.'
+        : 'لم يظهر داخل أي دليل حقيقي جمعته الأدوات (قد يكون مُختلقاً).';
+      emit({ type: 'rejected', thought, message: `رُفض "${claimed.slice(0, 120)}" — ${why}` });
+      messages.push({ role: 'assistant', content: JSON.stringify(action).slice(0, 1500) });
+      messages.push({ role: 'user', content: `رُفض الـflag: ${why} لا تخترع flag. تابع باستخدام الأدوات للعثور على الـflag الحقيقي من بيانات فعلية.` });
+      continue;
+    }
+
+    if (name === 'give_up') {
+      emit({ type: 'give_up', thought, message: String(args.reason || '').slice(0, 500) });
+      return { solved: false, flag: null, steps, reason: 'agent-gave-up' };
+    }
+
+    // Execute a real tool.
+    let result;
+    try { result = await runTool(name, args, ctx); }
+    catch (err) { result = { observation: `خطأ في الأداة (${name}): ${String(err?.message || err).slice(0, 300)}`, evidence: '' }; }
+    addEvidence(result.evidence);
+
+    emit({ type: 'action', action: name, args, thought, observation: result.observation });
+
+    // Auto-detect a flag that appeared in real evidence even before the model submits.
+    const auto = findFlag(result.evidence || '', flagRegex) || findFlag(result.observation || '', flagRegex);
+    if (auto && evidencePool.includes(auto)) {
+      emit({ type: 'flag', thought: 'عُثر على flag داخل نتيجة الأداة', message: auto });
+      return { solved: true, flag: auto, steps, reason: 'auto-detected' };
+    }
+
+    messages.push({ role: 'assistant', content: JSON.stringify(action).slice(0, 1500) });
+    messages.push({ role: 'user', content: `نتيجة الأداة (${name}):\n${String(result.observation).slice(0, OBS_TEXT_CAP)}\n\nأعِد خطوتك التالية ككائن JSON واحد فقط.` });
+  }
+
+  emit({ type: 'exhausted', message: `انتهت الخطوات (${maxSteps}) دون flag مؤكد.` });
+  return { solved: false, flag: null, steps, reason: 'max-steps' };
+}
+
+/* ------------------------------------------------------------------ */
+/* Self-test (no API key needed): node ctf-agent.mjs --selftest        */
+/* ------------------------------------------------------------------ */
+if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.includes('--selftest')) {
+  let pass = 0, fail = 0;
+  const eq = (name, got, want) => { const ok = got === want; console.log(`${ok ? '✓' : '✗'} ${name}`); if (ok) pass++; else { fail++; console.log(`   got:  ${JSON.stringify(got)}\n   want: ${JSON.stringify(want)}`); } };
+  const truthy = (name, got) => { const ok = Boolean(got); console.log(`${ok ? '✓' : '✗'} ${name}`); if (ok) pass++; else { fail++; console.log(`   got: ${JSON.stringify(got)}`); } };
+
+  eq('base64', decode('base64', 'ZmxhZ3t0ZXN0fQ=='), 'flag{test}');
+  eq('base64url', decode('base64url', 'ZmxhZ3t0ZXN0fQ'), 'flag{test}');
+  eq('hex', decode('hex', '666c61677b6865787d'), 'flag{hex}');
+  eq('rot13', decode('rot13', 'synt{ebg}'), 'flag{rot}');
+  eq('rotn', decode('rotn', ' pdkp', '2'), ' rfmr');
+  eq('atbash', decode('atbash', 'uozt'), 'flag');
+  eq('binary', decode('binary', '01100110 01101100 01100001 01100111'), 'flag');
+  eq('decimal', decode('decimal', '102 108 97 103'), 'flag');
+  eq('reverse', decode('reverse', '}galf{'), '{flag}');
+  eq('url', decode('url', 'flag%7Bweb%7D'), 'flag{web}');
+  eq('morse', decode('morse', '.-.. ---'), 'LO');
+  eq('base32', decode('base32', 'MZXW6==='), 'foo');
+  eq('xor (utf8 key)', decode('xor', Buffer.from('flag', 'utf8').map(b => b ^ 0x4b).toString('latin1'), 'K'), 'flag');
+  eq('xor (hex key)', decode('xor', Buffer.from('flag', 'utf8').map(b => b ^ 0xab).toString('latin1'), 'abab'), 'flag');
+  eq('rot47', decode('rot47', decode('rot47', 'flag{x}')), 'flag{x}');
+
+  // RSA: factor n, recover d, decrypt c. Textbook n=3233 (61·53), e=17 → "A".
+  truthy('rsa small (n=3233) → "A"', rsaSolve({ n: '3233', e: '17', c: '2790' }).evidence.startsWith('A'));
+  // Fermat-friendly close primes p=10007, q=10009 → n=100160063, encrypt "Hi".
+  (() => {
+    const p = 10007n, q = 10009n, n = p * q, e = 65537n, phi = (p - 1n) * (q - 1n);
+    const m = BigInt('0x' + Buffer.from('Hi').toString('hex'));           // "Hi"
+    const c = (function mp(b, x, mod){b%=mod;let r=1n;while(x>0n){if(x&1n)r=r*b%mod;b=b*b%mod;x>>=1n;}return r;})(m, e, n);
+    truthy('rsa fermat close primes → "Hi"', rsaSolve({ n: n.toString(), e: '65537', c: c.toString() }).evidence.startsWith('Hi'));
+  })();
+  truthy('rsa with given d', rsaSolve({ n: '3233', e: '17', c: '2790', d: '413' }).evidence.startsWith('A'));
+  // Wiener's attack on a real 1024-bit challenge (small d, large e) → CTF{wiener_8431}.
+  truthy('rsa Wiener (large e, small d)', rsaSolve({
+    n: '133395763244759662261392768201240092670644227036665485300551022569008675494324433808461748479905596902002060153130578368188580303905617466158045931119689675042058858204290858805958270124221575702006416336422018285890723469050152828120871674103845164228002828237824451678193951186953222073682281718742314287013',
+    e: '102006674242376299951067184277911287479178840815818110305321802775890371025371734672673533022323117242833935595063468578059708345885557703312126415584908028703592462819114233532875108028940918701347633143809323693121700263429218911760936919786311424184885851278556971174371743532945214938213371089977606016375',
+    c: '74954190970887512762961441292376420449261207268757271513922590161858569936764473177232729337879269532665412659421839463738569128225873420557845052470540670931096837603775144292555615258764353953252852927269521074562998671507087337054385116422562969915004627024801497742595293564004414059836864406755766380795',
+  }).evidence.includes('CTF{wiener_8431}'));
+  // MT19937: generate a real stream, then prove we predict the continuation exactly.
+  (() => {
+    const U=x=>x>>>0; const mt=new Array(624); mt[0]=U(0x1234abcd);
+    for(let i=1;i<624;i++) mt[i]=U((1812433253*(mt[i-1]^(mt[i-1]>>>30))+i));
+    let idx=624; const g=()=>{if(idx>=624){for(let k=0;k<624;k++){const y=U((mt[k]&0x80000000)|(mt[(k+1)%624]&0x7fffffff));mt[k]=U(mt[(k+397)%624]^(y>>>1));if(y&1)mt[k]=U(mt[k]^0x9908b0df);}idx=0;}let y=mt[idx++];y^=y>>>11;y^=(y<<7)&0x9d2c5680;y^=(y<<15)&0xefc60000;y^=y>>>18;return U(y);};
+    const seen=[];for(let i=0;i<624;i++)seen.push(g());
+    const truth=[];for(let i=0;i<8;i++)truth.push(g());
+    const r=mt19937Solve({ outputs: seen, count: 8 });
+    const pred=r.evidence.split('\n')[0].split(',').slice(0,8).map(Number);
+    truthy('mt19937 predicts next 8 exactly', truth.every((v,i)=>v===pred[i]));
+  })();
+
+  // Auto multi-layer decoder: base64(base64(rot13(flag))) → peel automatically.
+  (() => {
+    const rot13=t=>t.replace(/[A-Za-z]/g,c=>String.fromCharCode((c<='Z'?65:97)+(c.charCodeAt(0)-(c<='Z'?65:97)+13)%26));
+    const inner=Buffer.from(rot13('CTF{auto_layers}')).toString('base64');
+    const outer=Buffer.from(inner).toString('base64');
+    truthy('auto_decode peels 2×base64+rot13', autoDecode({ data: outer, flagFormat: 'CTF{...}' }).evidence.includes('CTF{auto_layers}'));
+  })();
+  // Single-byte XOR brute.
+  (() => {
+    const key=0x42; const pt='CTF{xor_byte}'; const ct=Buffer.from([...pt].map(c=>c.charCodeAt(0)^key));
+    truthy('xorBrute single byte', xorBrute({ dataHex: ct.toString('hex'), flagFormat: 'CTF{...}' }).evidence.includes('CTF{xor_byte}'));
+  })();
+  // Repeating-key XOR (crib-drag via flag prefix).
+  (() => {
+    const key=Buffer.from('KEY'); const pt=Buffer.from('CTF{repeating_xor_is_weak_1234}');
+    const ct=Buffer.alloc(pt.length); for(let i=0;i<pt.length;i++)ct[i]=pt[i]^key[i%key.length];
+    truthy('xorRepeating breaks repeating key', xorRepeating({ dataHex: ct.toString('hex'), flagFormat: 'CTF{...}' }).evidence.includes('CTF{repeating_xor_is_weak_1234}'));
+  })();
+  // Vigenère decrypt with key.
+  truthy('vigenere decrypt', vigenere({ data: vigenere({ data:'CTF', key:'KEY', mode:'encrypt' }).evidence.split('\n')[1], key:'KEY', mode:'decrypt' }).evidence.includes('CTF'));
+  // Affine brute (flagFormat as a regex so the plaintext is detected as the "flag").
+  (() => {
+    const enc=s=>s.replace(/[A-Z]/g,c=>String.fromCharCode((5*(c.charCodeAt(0)-65)+8)%26+65));
+    truthy('affine brute', affine({ data: enc('FLAGISAFFINE'), flagFormat: 'FLAG[A-Z]+' }).evidence.includes('FLAGISAFFINE'));
+  })();
+  // RSA cube-root (e=3, tiny message).
+  (() => {
+    const m=BigInt('0x'+Buffer.from('Hi').toString('hex')); const c=m**3n;
+    const n=(c+12345n); // n > c so no reduction (textbook small-e)
+    truthy('rsa cube-root e=3', rsaSolve({ n:n.toString(), e:'3', c:c.toString() }).evidence.startsWith('Hi'));
+  })();
+  // RSA common modulus.
+  (() => {
+    const p=1000000007n,q=1000000009n,n=p*q; const e1=17n,e2=65537n;
+    const m=12345678n; const c1=modpowT(m,e1,n),c2=modpowT(m,e2,n);
+    function modpowT(b,x,md){b%=md;let r=1n;while(x>0n){if(x&1n)r=r*b%md;b=b*b%md;x>>=1n;}return r;}
+    const r=rsaSolve({ n:n.toString(), e:e1.toString(), c:c1.toString(), e2:e2.toString(), c2:c2.toString() });
+    truthy('rsa common modulus', r.evidence.includes('12345678'));
+  })();
+  // JWT weak-secret brute.
+  (() => {
+    const h=Buffer.from('{"alg":"HS256","typ":"JWT"}').toString('base64url');
+    const p=Buffer.from('{"user":"admin"}').toString('base64url');
+    const sig=createHmac('sha256','secret').update(`${h}.${p}`).digest('base64url');
+    truthy('jwt brute HS256 secret', /secret/.test(jwtTool({ token:`${h}.${p}.${sig}` }).report));
+  })();
+  // Hash dictionary crack.
+  truthy('hash md5 dict crack', hashCrack({ hash: createHash('md5').update('password').digest('hex') }).report.includes('password'));
+  // base58.
+  eq('base58 decode', decode('base58', '2NEpo7TZRRrLZSi2U'), 'Hello World!');
+  // autoSolve: detects RSA from free-text n/e/c (plaintext "A", matched by a regex format).
+  truthy('autoSolve → RSA from text', autoSolve({ data: 'n = 3233\ne = 17\nc = 2790', flagFormat: '[A-Z]' }).solved);
+  // autoSolve: layered base64 encoding.
+  (() => {
+    const inner = Buffer.from('CTF{autosolve_wins}').toString('base64');
+    const outer = Buffer.from(inner).toString('base64');
+    const r = autoSolve({ data: `هذا هو التحدي: ${outer}`, flagFormat: 'CTF{...}' });
+    truthy('autoSolve → layered base64', r.solved && r.flag === 'CTF{autosolve_wins}');
+  })();
+  // autoSolve: full MT19937 challenge (array + ciphertext) end-to-end.
+  (() => {
+    const U=x=>x>>>0; const mt=new Array(624); mt[0]=U(0xBADC0DE);
+    for(let i=1;i<624;i++) mt[i]=U((1812433253*(mt[i-1]^(mt[i-1]>>>30))+i));
+    let idx=624; const g=()=>{if(idx>=624){for(let k=0;k<624;k++){const y=U((mt[k]&0x80000000)|(mt[(k+1)%624]&0x7fffffff));mt[k]=U(mt[(k+397)%624]^(y>>>1));if(y&1)mt[k]=U(mt[k]^0x9908b0df);}idx=0;}let y=mt[idx++];y^=y>>>11;y^=(y<<7)&0x9d2c5680;y^=(y<<15)&0xefc60000;y^=y>>>18;return U(y);};
+    const leak=[];for(let i=0;i<624;i++)leak.push(g());
+    const pt=Buffer.from('CTF{full_auto_mt}'); const ks=Buffer.alloc(pt.length);
+    const keystream=[];for(let i=0;i<Math.ceil(pt.length/4);i++)keystream.push(g());
+    const keyBytes=Buffer.alloc(keystream.length*4);keystream.forEach((v,i)=>keyBytes.writeUInt32LE(v>>>0,i*4));
+    for(let i=0;i<pt.length;i++)ks[i]=pt[i]^keyBytes[i];
+    const notes=`leak = [${leak.join(', ')}]\nct = ${ks.toString('hex')}`;
+    const r=autoSolve({ data: notes, flagFormat: 'CTF{...}' });
+    truthy('autoSolve → full MT19937 + XOR', r.solved && r.flag==='CTF{full_auto_mt}');
+  })();
+
+  const r1 = buildFlagRegex('');
+  truthy('default flag regex matches flag{..}', findFlag('here is flag{abc_123}!', r1) === 'flag{abc_123}');
+  const r2 = buildFlagRegex('CTF{...}');
+  eq('template CTF{...}', findFlag('x CTF{y_1} z', r2), 'CTF{y_1}');
+  const r3 = buildFlagRegex('picoCTF{');
+  eq('prefix picoCTF{', findFlag('a picoCTF{w00t} b', r3), 'picoCTF{w00t}');
+
+  eq('parseAction object', JSON.stringify(parseAction('```json\n{"action":"http","args":{"url":"/"}}\n```')), JSON.stringify({ action: 'http', args: { url: '/' } }));
+  eq('parseAction nested braces', parseAction('noise {"action":"decode","args":{"scheme":"base64","data":"{x}"}} tail').args.data, '{x}');
+  truthy('parseAction junk → null', parseAction('no json here') === null);
+
+  const af = analyzeFile(Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]), Buffer.from('....flag{in_file}....')]), buildFlagRegex(''), 't.png');
+  truthy('analyzeFile detects PNG', /PNG image/.test(af.report));
+  truthy('analyzeFile finds flag in strings', af.evidence.includes('flag{in_file}'));
+
+  // Mock-model loop: model blindly base64-decodes then submits → honesty gate passes.
+  (async () => {
+    const payload = Buffer.from('flag{loop_ok}').toString('base64');
+    const scripted = [
+      `{"thought":"decode","action":"decode","args":{"scheme":"base64","data":"${payload}"}}`,
+      `{"thought":"submit","action":"submit","args":{"flag":"flag{loop_ok}"}}`,
+    ];
+    let idx = 0;
+    const res = await solveCtf({ flagFormat: 'flag{...}', notes: 'decode this', callModel: async () => ({ ok: true, text: scripted[idx++] }) });
+    truthy('loop solves via decode+submit', res.solved && res.flag === 'flag{loop_ok}');
+
+    // Honesty gate: model submits a made-up flag never seen in evidence → rejected, then gives up.
+    let j = 0;
+    const scripted2 = [
+      `{"action":"submit","args":{"flag":"flag{made_up}"}}`,
+      `{"action":"give_up","args":{"reason":"no data"}}`,
+    ];
+    const res2 = await solveCtf({ flagFormat: 'flag{...}', callModel: async () => ({ ok: true, text: scripted2[j++] }) });
+    truthy('honesty gate rejects fabricated flag', !res2.solved);
+    truthy('rejected step recorded', res2.steps.some(s => s.type === 'rejected'));
+
+    console.log(`\n${fail === 0 ? '✅ ALL PASS' : '❌ FAILURES'} — ${pass} passed, ${fail} failed`);
+    process.exit(fail === 0 ? 0 : 1);
+  })();
+}
