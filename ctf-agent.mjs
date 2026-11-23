@@ -1479,8 +1479,12 @@ export function autoSolve({ data = '', file = null, flagFormat } = {}) {
       return null;
     },
   };
+  // Multi-part flags (CTF{A_B_C}) assembled from separately-described sub-challenges.
+  const fmtBody = (String(flagFormat || '').match(/\{(.+?)\}/) || [])[1] || '';
+  const isMultipart = /[^A-Za-z0-9]/.test(fmtBody) && fmtBody.split(/[^A-Za-z0-9]+/).filter(Boolean).length >= 2;
+  runners.multipart = () => { if (!isMultipart) return null; try { const r = multipartSolve({ data: text, flagFormat }); return r.solved ? r.flag : null; } catch { return null; } };
   // Default order (cheap/high-signal first); experience moves proven winners ahead.
-  const DEFAULT_ORDER = ['direct', 'rsa', 'mt19937', 'jwt', 'hash', 'auto_decode', 'xor-brute', 'xor-repeating', 'vigenere', 'affine', 'substitution', 'many-time-pad', 'file'];
+  const DEFAULT_ORDER = [...(isMultipart ? ['multipart'] : []), 'direct', 'rsa', 'mt19937', 'jwt', 'hash', 'auto_decode', 'xor-brute', 'xor-repeating', 'vigenere', 'affine', 'substitution', 'many-time-pad', 'file'];
   // Self-authored tools the agent learned earlier — auto-tried on matching inputs,
   // so a challenge type solved once gets solved again with no model involvement.
   const learnedOrder = [];
@@ -1503,6 +1507,93 @@ export function autoSolve({ data = '', file = null, flagFormat } = {}) {
   return { solved: false, flag: null, fingerprint: fp,
     report: `autoSolve لم يجد flag تلقائياً (بصمة: ${fp}). جرّب: ${tried.join(', ') || '(لا شيء مطابق)'}.`,
     evidence: tried.join('\n') };
+}
+
+/* ------------------------------------------------------------------ */
+/* Multi-part solver — assembles flags like CTF{A_B_C} where each part  */
+/* is a separately-described sub-challenge (base64 / XOR / RSA / …).    */
+/* Each part is solved with the right deterministic tool and the pieces */
+/* are joined per the flag format. Every exact part (base64/hex/RSA-cube)*/
+/* is proven; XOR parts are confirmed by yielding readable English.     */
+/* ------------------------------------------------------------------ */
+function breakXorRepeat(ct, forcedKs) {
+  const score = buf => { let s = 0; for (const b of buf) { if (b === 32 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)) s += 2; else if (b >= 32 && b <= 126) s += 1; else if (b === 10 || b === 9) s += 0; else return -1e9; } return s; };
+  const sizes = forcedKs ? [forcedKs] : [];
+  if (!sizes.length) for (let k = 1; k <= 16; k++) sizes.push(k);
+  let best = null;
+  for (const ks of sizes) {
+    const key = Buffer.alloc(ks);
+    for (let col = 0; col < ks; col++) {
+      let bb = { s: -1e9, k: 0 };
+      for (let k = 0; k < 256; k++) { const col2 = []; for (let i = col; i < ct.length; i += ks) col2.push(ct[i] ^ k); const sc = score(Buffer.from(col2)); if (sc > bb.s) bb = { s: sc, k }; }
+      key[col] = bb.k;
+    }
+    const out = Buffer.alloc(ct.length); for (let i = 0; i < ct.length; i++) out[i] = ct[i] ^ key[i % ks];
+    const sc = score(out);
+    if (sc > -1e9 && (!best || sc / ct.length > best.rate)) best = { key: key.toString('latin1'), plaintext: out.toString('latin1'), rate: sc / ct.length };
+  }
+  return best;
+}
+const _SCHEME_WORDS = new Set(['base64', 'base64url', 'base32', 'base58', 'base62', 'base85', 'ascii85', 'hex', 'rot13', 'rot47', 'atbash', 'morse', 'binary', 'decimal', 'reverse', 'caesar', 'xor', 'rsa', 'rabin', 'vigenere', 'affine']);
+function solvePart(section) {
+  const s = section;
+  // Candidate data blobs, excluding the technique keyword itself (e.g. the word "base64").
+  const grabBase = (alpha) => (s.match(new RegExp(`[${alpha}]{4,}={0,2}`, 'g')) || [])
+    .filter(t => !_SCHEME_WORDS.has(t.toLowerCase().replace(/=+$/, ''))).sort((a, b) => b.length - a.length)[0];
+  // RSA
+  if (/rsa|\bn\s*=\s*\d/i.test(s) && /\bc\s*=\s*\d/i.test(s)) {
+    const n = (s.match(/\bn\s*=\s*(\d+)/i) || [])[1], e = (s.match(/\be\s*=\s*(\d+)/i) || [])[1] || '65537', c = (s.match(/\bc\s*=\s*(\d+)/i) || [])[1];
+    const r = rsaSolve({ n, e, c }); const m = (r.evidence.split('\n')[0] || '').trim(); return m;
+  }
+  // XOR (hex ciphertext)
+  if (/\bxor\b/i.test(s)) {
+    const hex = (s.match(/[0-9a-f]{20,}/i) || [])[0]; if (!hex) return null;
+    const ksM = s.match(/(\d+)\s*(?:بايت|bytes?|أحرف|chars?)/i); const ks = ksM ? parseInt(ksM[1], 10) : 0;
+    const br = breakXorRepeat(Buffer.from(hex, 'hex'), ks || undefined); if (!br) return null;
+    // Answer is the KEY if the part says so ("هو المفتاح" / "the key itself"), else the plaintext.
+    return /المفتاح|\bkey\b/i.test(s) && /نفسه|itself|هو المفتاح|is the key/i.test(s) ? br.key : br.plaintext.trim();
+  }
+  // Declared encodings (try the named scheme, then its decode).
+  const schemes = [['base64url', /base64url/i], ['base64', /base64/i], ['base32', /base32/i], ['base58', /base58/i], ['base62', /base62/i], ['ascii85', /ascii85|base85/i], ['hex', /\bhex\b/i], ['rot13', /rot13/i], ['atbash', /atbash/i], ['morse', /morse|مورس/i], ['binary', /binary|ثنائ/i], ['decimal', /decimal|عشري/i], ['reverse', /reverse|عكس/i]];
+  for (const [name, re] of schemes) {
+    if (!re.test(s)) continue;
+    let blob;
+    if (name === 'hex') blob = (s.match(/[0-9a-f]{4,}/gi) || []).sort((a, b) => b.length - a.length)[0];
+    else if (name === 'base64' || name === 'base64url') blob = grabBase('A-Za-z0-9+/_\\-');
+    else if (name === 'base32') blob = grabBase('A-Z2-7');
+    else if (name === 'binary') blob = (s.match(/[01 ]{8,}/g) || []).sort((a, b) => b.length - a.length)[0];
+    else if (name === 'decimal') blob = (s.match(/(?:\d{1,3}[\s,]+){3,}\d{1,3}/g) || [])[0];
+    else blob = (s.split(/\n/).map(x => x.trim()).filter(Boolean).sort((a, b) => b.length - a.length)[0]);
+    try { const out = decode(name, blob || ''); if (out && /[\x20-\x7e]/.test(out)) return out.trim(); } catch { /* try next */ }
+  }
+  // Caesar: brute shifts, keep most English-looking.
+  if (/caesar|قيصر|shift/i.test(s)) {
+    const line = s.split(/\n/).map(x => x.trim()).filter(x => /[A-Za-z]{3,}/.test(x)).sort((a, b) => b.length - a.length)[0] || '';
+    let best = null; for (let k = 1; k < 26; k++) { const o = decode('rotn', line, String(k)); const sc = (o.match(/[etaoin ]/gi) || []).length; if (!best || sc > best.sc) best = { sc, o }; } return best ? best.o.trim() : null;
+  }
+  return null;
+}
+export function multipartSolve({ data, flagFormat } = {}) {
+  const fm = String(flagFormat || '').match(/^(.*?\{)(.+?)(\}.*)$/);
+  if (!fm) throw new Error('صيغة الفلاج ليست متعددة الأجزاء (مثال: CTF{A_B_C}).');
+  const prefix = fm[1], suffix = fm[3], body = fm[2];
+  const tokens = body.split(/[^A-Za-z0-9]+/).filter(Boolean);
+  const sep = (body.match(/[^A-Za-z0-9]+/) || ['_'])[0];
+  if (tokens.length < 2) throw new Error('لم أجد أجزاء متعددة في الصيغة.');
+  const text = String(data || '');
+  // Locate each part marker (الجزء A / Part A / A: / A)).
+  const pos = tokens.map(tok => { const m = text.match(new RegExp(`(?:الجزء|part|section)\\s*${tok}\\b|(?:^|\\n)\\s*${tok}\\s*[:\\)]`, 'i')); return m ? m.index : -1; });
+  if (pos.some(p => p < 0)) throw new Error('تعذّر تحديد أقسام كل الأجزاء في النص.');
+  const parts = [], report = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const end = i + 1 < tokens.length ? pos[i + 1] : text.length;
+    const section = text.slice(pos[i], end);
+    const ans = solvePart(section);
+    if (ans == null || ans === '') throw new Error(`تعذّر حل الجزء ${tokens[i]}.`);
+    parts.push(ans); report.push(`${tokens[i]} = ${ans}`);
+  }
+  const flag = prefix + parts.join(sep) + suffix;
+  return { solved: true, flag, report: `✔ تجميع متعدّد المراحل:\n${report.join('\n')}\n🏁 ${flag}`, evidence: `${flag}\n${report.join('\n')}` };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1597,6 +1688,7 @@ export const CTF_SYSTEM_PROMPT = [
   'لا تكتب أي نص خارج JSON. لا تضع أسوار شيفرة (```), فقط JSON خام.',
   'مهم: البيانات الكاملة للتحدي (الملاحظات/الملف) متاحة للأدوات داخل الخادم حتى لو ظهرت لك مقصوصة. لذلك للبيانات الضخمة (مثل مصفوفة 624 عدداً لـ MT19937) **لا تحاول نسخها بنفسك** — استدعِ {"action":"solve","args":{}} وسيعمل على المدخل كاملاً.',
   'الأدوات المتاحة (action):',
+  '• {"thought":"...","action":"multipart","args":{}} — للفلاج متعدّد المراحل (مثل CTF{A_B_C}) حيث كل جزء تحدٍّ منفصل موصوف في النص: يحل كل جزء بالتقنية المناسبة ويجمّعهم تلقائياً. (action "solve" يستدعيه تلقائياً عند اكتشاف صيغة متعددة الأجزاء.)',
   '• {"thought":"...","action":"solve","args":{}} — **ابدأ دائماً بهذه.** محرّك شامل يبصم المدخل ويجرّب كل الهجمات الحتمية المناسبة تلقائياً (RSA بكل هجماته، MT19937، فك متعدّد الطبقات، XOR، Vigenère/Affine، JWT، هاش، تحليل الملف) على البيانات الكاملة ويعيد الـflag إن وُجد. إن لم ينجح، انتقل لأداة محدّدة.',
   '• {"thought":"...","action":"http","args":{"url":"...","method":"GET","headers":{},"body":""}} — يرسل طلب HTTP حقيقي للهدف (SQLi/XSS/IDOR/LFI/auth…). استخدم عناوين نسبية أو كاملة.',
   '• {"thought":"...","action":"decode","args":{"scheme":"base64|base64url|base32|hex|url|rot13|rotn|rot47|atbash|binary|decimal|morse|reverse|xor|gzip|zlib|ascii85","data":"...","key":"(لـ xor/rotn)"}} — فك ترميز/تشفير حتمي.',
@@ -1690,6 +1782,10 @@ async function runTool(action, args, ctx) {
     }
     case 'auto_decode': case 'autodecode': {
       const r = autoDecode({ flagFormat: ctx.flagRegex?.source, ...args });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'multipart': {
+      const r = multipartSolve({ data: args?.data ?? ctx.autoText, flagFormat: ctx.flagFormatRaw || args?.flagFormat });
       return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
     }
     case 'solve': case 'auto': {
@@ -1831,7 +1927,7 @@ export async function solveCtf(opts = {}) {
   // tools this way, not by the model relaying them).
   const autoText = [opts.notes || '', opts.target || ''].filter(Boolean).join('\n');
   const ctx = {
-    target: opts.target || '', file, filename: opts.filename || 'upload', flagRegex,
+    target: opts.target || '', file, filename: opts.filename || 'upload', flagRegex, flagFormatRaw: opts.flagFormat || '',
     autoText,
     scan: typeof opts.scan === 'function' ? opts.scan : null,
     evidence: () => evidencePool,
@@ -1884,7 +1980,7 @@ export async function solveCtf(opts = {}) {
   // Every approach the agent can take. On a stall we steer it to an UNTRIED one
   // (and to `script`, the universal tool for any novel case) instead of giving up —
   // so it keeps finding solutions on its own without new tools being hand-added.
-  const ALL_APPROACHES = ['solve', 'auto_decode', 'rsa', 'mt19937', 'xor', 'vigenere', 'affine', 'substitution',
+  const ALL_APPROACHES = ['solve', 'multipart', 'auto_decode', 'rsa', 'mt19937', 'xor', 'vigenere', 'affine', 'substitution',
     'ecb', 'mtp', 'dlog', 'ecc', 'rabin', 'crt', 'jwt', 'hash', 'length_ext', 'padding_oracle', 'http', 'scan', 'search', 'script', 'define_tool'];
   const triedTools = new Set();
   const untried = () => ALL_APPROACHES.filter(t => !triedTools.has(t));
@@ -2175,6 +2271,14 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
     truthy('experience: export is non-empty', Object.keys(snap).length > 0);
     _experience.clear(); importExperience(snap);
     truthy('experience: survives export→import', suggestMethods(fp).includes('auto_decode'));
+  })();
+  // Multi-part: assemble CTF{A_B_C} from a base64 part and an RSA e=3 cube-root part.
+  (() => {
+    const A = 'xyz'; const b64 = Buffer.from(A).toString('base64');
+    const mc = BigInt('0x' + Buffer.from('abcde').toString('hex')); const cc = mc ** 3n; const nc = cc + 12345n;
+    const data = `الجزء A: base64\n${b64}\nالجزء B: RSA\nn = ${nc}\ne = 3\nc = ${cc}\nالجزء B هو الرسالة.`;
+    const r = multipartSolve({ data, flagFormat: 'CTF{A_B}' });
+    truthy('multipart assembles CTF{A_B}', r.solved && r.flag === 'CTF{xyz_abcde}');
   })();
   // Self-authored tool: once defined (general, reads `data`), autoSolve uses it on a NEW challenge.
   (() => {
