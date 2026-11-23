@@ -300,12 +300,13 @@ function ecmMul(k, P, a, n) {
   while (k > 0n) { if (k & 1n) R = ecmAddOrThrow(R, base, a, n); base = ecmAddOrThrow(base, base, a, n); if (base === null) break; k >>= 1n; }
   return R;
 }
-function ecmFactor(n, B1 = 50000, curves = 60) {
+function ecmFactor(n, B1 = 50000, curves = 60, deadline = Infinity) {
   if (n % 2n === 0n) return 2n;
   if (n % 3n === 0n) return 3n;
   const primes = primesUpTo(B1);
   let st = ((n % 2147483629n) + 12345n); const rnd = () => { st = (st * 48271n) % 2147483647n; return st; };
   for (let i = 0; i < curves; i++) {
+    if (Date.now() > deadline) return null;
     const a = rnd() % n;
     let P = [rnd() % n, rnd() % n];
     try {
@@ -328,17 +329,28 @@ function pollardPminus1(n, B = 100000) {
   const d = gcdBig(a - 1n, n);
   return d > 1n && d < n ? d : null;
 }
+// Brent's variant of Pollard's rho with batched gcd — fast and robust; cracks
+// typical CTF semiprimes in well under a millisecond.
 function pollardRho(n, deadline) {
   if ((n & 1n) === 0n) return 2n;
-  for (let c = 1n; c < 20n; c++) {
-    let x = 2n, y = 2n, d = 1n;
+  for (let c = 1n; c < 64n; c++) {
     const f = v => ((v * v) % n + c) % n;
-    while (d === 1n) {
+    let y = 2n, r = 1n, q = 1n, g = 1n, x = 2n, ys = 2n;
+    while (g === 1n) {
+      x = y;
+      for (let i = 0n; i < r; i++) y = f(y);
+      let k = 0n;
+      while (k < r && g === 1n) {
+        ys = y;
+        const lim = (r - k) < 256n ? (r - k) : 256n;
+        for (let i = 0n; i < lim; i++) { y = f(y); q = (q * absBig(x - y)) % n; }
+        g = gcdBig(q, n); k += 256n;
+      }
+      r <<= 1n;
       if (Date.now() > deadline) return null;
-      x = f(x); y = f(f(y));
-      d = gcdBig(absBig(x - y), n);
     }
-    if (d !== n) return d;
+    if (g === n) { do { ys = f(ys); g = gcdBig(absBig(x - ys), n); } while (g === 1n); }
+    if (g !== 1n && g !== n) return g;
   }
   return null;
 }
@@ -353,15 +365,17 @@ function factorize(n, budgetMs = 12_000) {
     if (isProbablePrime(m)) { factors.push(m); continue; }
     let d = null;
     for (const p of SMALL_PRIMES) { if (m % p === 0n) { d = p; break; } }
-    // Fermat only pays off for primes that are CLOSE (a few quick iterations); give it
-    // a tiny budget so it stays instant on that case and never stalls the general one.
-    if (!d) d = fermatFactor(m, 2_000);
-    // Pollard p-1 catches smooth (p-1) factors quickly.
-    if (!d) d = pollardPminus1(m, 50_000);
-    // Pollard's rho is the general-purpose workhorse — try it next.
+    // Pollard's rho first — general-purpose and near-instant on small/medium moduli,
+    // so typical CTF RSA factors in well under a millisecond (no wasted warm-up).
+    if (!d) d = pollardRho(m, Math.min(deadline, Date.now() + 1500));
+    // A quick Fermat pass catches close primes instantly.
+    if (!d) d = fermatFactor(m, 20_000);
+    // Pollard p-1 catches smooth (p-1) factors.
+    if (!d) d = pollardPminus1(m, 100_000);
+    // ECM catches medium factors that rho is slow on (deadline-bounded).
+    if (!d && Date.now() < deadline) d = ecmFactor(m, 20000, 40, deadline);
+    // Last-resort long rho/fermat within the remaining budget.
     if (!d) d = pollardRho(m, deadline);
-    // ECM catches medium factors that rho is slow on.
-    if (!d && Date.now() < deadline) d = ecmFactor(m, 20000, 40);
     // Last resort: a longer Fermat sweep before admitting defeat.
     if (!d) d = fermatFactor(m, 400_000);
     if (!d) throw new Error('فشل تحليل n إلى عوامله الأولية (المعامل قوي جداً لهذا الوكيل).');
