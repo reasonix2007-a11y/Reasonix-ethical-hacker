@@ -266,6 +266,20 @@ function fermatFactor(n, maxIter = 400_000) {
   }
   return null;
 }
+// Pollard p-1: factors n fast when some prime factor p has smooth (p-1).
+function pollardPminus1(n, B = 100000) {
+  let a = 2n;
+  for (let j = 2n; j <= BigInt(B); j++) {
+    a = modpow(a, j, n);
+    if ((j & 0x3ffn) === 0n || j === BigInt(B)) {    // check gcd periodically
+      const d = gcdBig(a - 1n, n);
+      if (d > 1n && d < n) return d;
+      if (d === n) return null;
+    }
+  }
+  const d = gcdBig(a - 1n, n);
+  return d > 1n && d < n ? d : null;
+}
 function pollardRho(n, deadline) {
   if ((n & 1n) === 0n) return 2n;
   for (let c = 1n; c < 20n; c++) {
@@ -294,6 +308,8 @@ function factorize(n, budgetMs = 12_000) {
     // Fermat only pays off for primes that are CLOSE (a few quick iterations); give it
     // a tiny budget so it stays instant on that case and never stalls the general one.
     if (!d) d = fermatFactor(m, 2_000);
+    // Pollard p-1 catches smooth (p-1) factors quickly.
+    if (!d) d = pollardPminus1(m, 50_000);
     // Pollard's rho is the general-purpose workhorse — try it next.
     if (!d) d = pollardRho(m, deadline);
     // Last resort: a longer Fermat sweep before admitting defeat.
@@ -882,21 +898,51 @@ export function manyTimePad({ ciphertexts, flagFormat } = {}) {
 }
 
 // Discrete log g^x ≡ h (mod p) via Baby-step Giant-step. Weak Diffie-Hellman.
+// Baby-step giant-step for g^x ≡ h in a (sub)group of known order `ord` mod P.
+function bsgs(G, H, P, ord) {
+  const m = isqrt(ord) + 1n;
+  if (m > 6_000_000n) throw new Error('حجم المجموعة الفرعية أكبر من قدرة BSGS.');
+  const table = new Map(); let e = 1n;
+  for (let j = 0n; j < m; j++) { if (!table.has(e.toString())) table.set(e.toString(), j); e = (e * G) % P; }
+  const factor = modpow(modinv(G, P), m, P);
+  let gamma = ((H % P) + P) % P;
+  for (let i = 0n; i < m; i++) {
+    const j = table.get(gamma.toString());
+    if (j !== undefined) return (i * m + j) % ord;
+    gamma = (gamma * factor) % P;
+  }
+  return null;
+}
 export function discreteLog({ g, h, p, order } = {}) {
   const G = toBigInt(g), H = toBigInt(h), P = toBigInt(p);
   const N = (order != null && String(order).trim()) ? toBigInt(order) : P - 1n;
-  const m = isqrt(N) + 1n;
-  if (m > 6_000_000n) throw new Error('حجم المجموعة أكبر من قدرة BSGS هنا (p كبير جداً).');
-  const table = new Map(); let e = 1n;
-  for (let j = 0n; j < m; j++) { table.set(e.toString(), j); e = (e * G) % P; }
-  const factor = modpow(modinv(G, P), m, P);          // g^{-m} mod p
-  let gamma = H;
-  for (let i = 0n; i < m; i++) {
-    const j = table.get(gamma.toString());
-    if (j !== undefined) { const x = (i * m + j) % N; return { report: `✔ اللوغاريتم المنفصل x = ${x} (تحقّق: g^x mod p = ${modpow(G, x, P)}, h = ${H})`, evidence: `${x}` }; }
-    gamma = (gamma * factor) % P;
+  const verify = x => (x !== null && modpow(G, x, P) === ((H % P) + P) % P);
+  // Plain BSGS when the order is small enough.
+  if (isqrt(N) + 1n <= 6_000_000n) {
+    const x = bsgs(G, H, P, N);
+    if (verify(x)) return { report: `✔ اللوغاريتم المنفصل x = ${x} (BSGS، تحقّق: g^x mod p = h).`, evidence: `${x}` };
   }
-  throw new Error('لم يُعثر على اللوغاريتم المنفصل ضمن الحدود.');
+  // Pohlig–Hellman: if the order is smooth, solve per prime-power subgroup + CRT.
+  const factors = factorize(N, 8_000);
+  const prime = [...new Set(factors.map(String))].map(BigInt);
+  const congR = [], congM = [];
+  for (const pr of prime) {
+    let e = 0n, t = N; while (t % pr === 0n) { t /= pr; e++; }
+    const pe = pr ** e;                                  // prime power dividing N
+    if (isqrt(pr) + 1n > 6_000_000n) throw new Error('عامل أوّلي كبير جداً في الرتبة — الرتبة ليست ملساء بما يكفي.');
+    // Solve x mod p^e digit by digit in base pr.
+    let x = 0n, gamma = modpow(G, N / pr, P);
+    for (let k = 0n; k < e; k++) {
+      const hk = modpow(modpow(G, x, P) === 0n ? 0n : (H * modinv(modpow(G, x, P), P)) % P, N / (pr ** (k + 1n)), P);
+      const dk = bsgs(gamma, hk, P, pr);
+      if (dk === null) throw new Error('فشل Pohlig–Hellman في مجموعة فرعية.');
+      x += dk * (pr ** k);
+    }
+    congR.push(((x % pe) + pe) % pe); congM.push(pe);
+  }
+  const [x] = crtCombine(congR, congM);
+  if (verify(x)) return { report: `✔ اللوغاريتم المنفصل x = ${x} (Pohlig–Hellman، رتبة ملساء).`, evidence: `${x}` };
+  throw new Error('لم يُعثر على اللوغاريتم المنفصل (الرتبة غير ملساء وكبيرة).');
 }
 
 /* ------------------------------------------------------------------ */
@@ -946,6 +992,64 @@ export function eccSolve({ p, a, b, Gx, Gy, Qx, Qy, order } = {}) {
     gamma = ecAdd(gamma, negmG, A, P);
   }
   throw new Error('لم يُعثر على ECDLP ضمن الحدود.');
+}
+
+/* ------------------------------------------------------------------ */
+/* Number-theory toolkit: CRT, modular sqrt (Tonelli–Shanks), Rabin.   */
+/* ------------------------------------------------------------------ */
+
+// Combine x ≡ rs[i] (mod ms[i]) for pairwise-coprime moduli.
+function crtCombine(rs, ms) {
+  let R = ((rs[0] % ms[0]) + ms[0]) % ms[0], M = ms[0];
+  for (let i = 1; i < ms.length; i++) {
+    const mi = ms[i];
+    const inv = modinv(((M % mi) + mi) % mi, mi);     // throws if not coprime
+    const t = ((((rs[i] - R) % mi) + mi) % mi) * inv % mi;
+    R = R + M * t; M = M * mi; R = ((R % M) + M) % M;
+  }
+  return [R, M];
+}
+export function crtSolve({ remainders, moduli, r, m } = {}) {
+  const rs = (Array.isArray(remainders) ? remainders : String(remainders ?? r ?? '').match(/-?\d+/g) || []).map(toBigInt);
+  const ms = (Array.isArray(moduli) ? moduli : String(moduli ?? m ?? '').match(/\d+/g) || []).map(toBigInt);
+  if (rs.length < 2 || rs.length !== ms.length) throw new Error('أعطِ قائمتي بواقٍ ومقاييس متساويتي الطول (≥2).');
+  const [R, M] = crtCombine(rs, ms);
+  return { report: `CRT: x ≡ ${R} (mod ${M})`, evidence: `${R}\n${M}` };
+}
+// Modular square root mod prime p (Tonelli–Shanks). Returns a root or null.
+function modsqrt(n, p) {
+  n = ((n % p) + p) % p;
+  if (n === 0n) return 0n;
+  if (p === 2n) return n;
+  if (modpow(n, (p - 1n) / 2n, p) !== 1n) return null;      // non-residue
+  if (p % 4n === 3n) return modpow(n, (p + 1n) / 4n, p);
+  let q = p - 1n, s = 0n; while ((q & 1n) === 0n) { q >>= 1n; s++; }
+  let z = 2n; while (modpow(z, (p - 1n) / 2n, p) !== p - 1n) z++;
+  let m = s, c = modpow(z, q, p), t = modpow(n, q, p), r = modpow(n, (q + 1n) / 2n, p);
+  while (t !== 1n) {
+    let i = 0n, tt = t; while (tt !== 1n) { tt = tt * tt % p; i++; if (i === m) return null; }
+    const b = modpow(c, 1n << (m - i - 1n), p); m = i; c = b * b % p; t = t * c % p; r = r * b % p;
+  }
+  return r;
+}
+// Rabin decryption: c = m² mod n, n = p·q. Returns all four square roots.
+export function rabinSolve({ n, c, p, q, flagFormat } = {}) {
+  const N = toBigInt(n), C = toBigInt(c);
+  let P, Q;
+  if (p && q) { P = toBigInt(p); Q = toBigInt(q); }
+  else { const fs = factorize(N); if (fs.length !== 2) throw new Error('Rabin يتطلب n = p·q (عاملين أوّليين).'); [P, Q] = fs; }
+  const mp = modsqrt(C, P), mq = modsqrt(C, Q);
+  if (mp === null || mq === null) throw new Error('لا جذر تربيعي نمطي — تحقّق من c و n.');
+  const re = buildFlagRegex(flagFormat);
+  const roots = new Set();
+  for (const a of [mp, P - mp]) for (const b of [mq, Q - mq]) {
+    const [R] = crtCombine([a, b], [P, Q]);
+    roots.add(R);
+  }
+  const texts = [...roots].map(R => bigintToBytes(R).toString('latin1'));
+  const hit = texts.map(t => findFlag(t, re)).find(Boolean);
+  return { report: `Rabin — الجذور الأربعة:\n${texts.map(t => t.replace(/[^\x20-\x7e]/g, '.')).join('\n')}${hit ? `\n🏁 ${hit}` : ''}`,
+    evidence: `${hit || ''}\n${texts.join('\n')}` };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1341,6 +1445,8 @@ export const CTF_SYSTEM_PROMPT = [
   '• {"thought":"...","action":"dlog","args":{"g":"...","h":"...","p":"...","order":"(اختياري)"}} — يحل اللوغاريتم المنفصل g^x≡h mod p (Diffie-Hellman ضعيف) عبر BSGS.',
   '• {"thought":"...","action":"ecc","args":{"p":"...","a":"...","b":"...","Gx":"...","Gy":"...","Qx":"...","Qy":"...","order":"(اختياري)"}} — يحل ECDLP (k·G=Q) على منحنى بيضوي ضعيف عبر BSGS.',
   '• {"thought":"...","action":"padding_oracle","args":{"ciphertextHex":"IV+الكتل","url":"http://.../{ct}","method":"POST","body":"(قالب فيه {ct})","validWhen":"200 أو regex"}} — هجوم padding oracle على CBC: يفك النص بلا مفتاح باستخدام خدمة تكشف صحّة الـpadding. {ct} يُستبدل بالنص المزوّر.',
+  '• {"thought":"...","action":"crt","args":{"remainders":[r1,r2,...],"moduli":[m1,m2,...]}} — نظرية البواقي الصينية: يحل x ≡ r_i (mod m_i).',
+  '• {"thought":"...","action":"rabin","args":{"n":"...","c":"...","p":"(اختياري)","q":"(اختياري)"}} — فك تشفير Rabin (c=m² mod n): يعيد الجذور الأربعة ويختار المطابق للصيغة.',
   '• {"thought":"...","action":"rsa","args":{...}} — بالإضافة للأساسي، يدعم: الجذر التكعيبي (e صغير)، المعامل المشترك (e2,c2)، العامل المشترك (n2)، وHåstad (n و c كمصفوفات/قوائم).',
   '• {"thought":"...","action":"jwt","args":{"token":"xxx.yyy.zzz","secrets":"(اختياري)"}} — يفك JWT، يقترح تزوير alg=none، ويخمّن سر HS256 الضعيف.',
   '• {"thought":"...","action":"hash","args":{"hash":"md5/sha1/sha256 hex","wordlist":"(اختياري)"}} — يحدّد نوع الهاش ويكسره بقاموس.',
@@ -1459,6 +1565,14 @@ async function runTool(action, args, ctx) {
     }
     case 'ecc': case 'ecdlp': {
       const r = eccSolve(args || {});
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'crt': {
+      const r = crtSolve(args || {});
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'rabin': {
+      const r = rabinSolve({ flagFormat: ctx.flagRegex?.source, ...args });
       return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
     }
     case 'padding_oracle': case 'padding': {
@@ -1851,6 +1965,16 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
   // Discrete log via BSGS: 5^10 mod 1019.
   (() => { const p=1019n,g=5n,x=10n; const h=(function mp(b,e,m){b%=m;let r=1n;while(e>0n){if(e&1n)r=r*b%m;b=b*b%m;e>>=1n;}return r;})(g,x,p);
     truthy('discreteLog BSGS', discreteLog({ g:'5', h:h.toString(), p:'1019' }).evidence.trim()==='10'); })();
+  // CRT: x≡2 mod 3, x≡3 mod 5, x≡2 mod 7 → 23.
+  eq('crt combine', crtSolve({ remainders:[2,3,2], moduli:[3,5,7] }).evidence.split('\n')[0], '23');
+  // Pohlig–Hellman discrete log with smooth order (p=1013, order 1012=2²·11·23).
+  (() => { const p=1013n,g=3n,x=777n; const mp=(b,e,m)=>{b%=m;let r=1n;while(e>0n){if(e&1n)r=r*b%m;b=b*b%m;e>>=1n;}return r;}; const h=mp(g,x,p);
+    const r=discreteLog({ g:'3', h:h.toString(), p:'1013' }); truthy('discreteLog Pohlig-Hellman', mp(3n,BigInt(r.evidence.trim()),1013n)===h); })();
+  // Rabin: c=m² mod n, recover flag among the 4 roots (n > m so no reduction loss).
+  (() => { const p=1000000007n,q=1000000009n,n=p*q; const m=BigInt('0x'+Buffer.from('CTF{rb}').toString('hex')); const c=m*m%n;
+    truthy('rabin recovers flag', rabinSolve({ n:n.toString(), c:c.toString(), p:p.toString(), q:q.toString(), flagFormat:'CTF{...}' }).evidence.includes('CTF{rb}')); })();
+  // Pollard p-1 factoring (smooth p-1): p=1000003 (p-1=2·3·166667), q=1000033.
+  (() => { const r=rsaSolve({ n:(1000003n*1000033n).toString(), e:'65537', c:'2' }); truthy('rsa via pollard p-1 path factors', /عوامل n/.test(r.report)); })();
   // Substitution: best-effort statistical break recovers most of a long English text.
   (() => {
     const pt='THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG WHILE THE EARLY MORNING SUN RISES OVER THE QUIET RIVER AND THE CHILDREN PLAY NEAR THE OLD STONE BRIDGE THAT CROSSES INTO THE ANCIENT FOREST WHERE MANY SECRETS REMAIN HIDDEN FROM THOSE WHO NEVER BOTHER TO LOOK BENEATH THE SURFACE OF THINGS';
