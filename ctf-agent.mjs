@@ -60,11 +60,21 @@ export function buildFlagRegex(format) {
   try { return new RegExp(source); } catch { return /(?:flag|FLAG|ctf|CTF)\{[^}\r\n]{1,256}\}/; }
 }
 
+// A real flag is printable ASCII (no control bytes). This single guard kills a whole
+// class of false positives — e.g. a crib-drag/XOR decryption that merely STARTS with
+// the flag prefix but is garbage after it. Correctness rule: never report such a flag.
+const isPrintableFlag = s => typeof s === 'string' && /^[\x20-\x7e]+$/.test(s);
 export function findFlag(text, flagRegex) {
   if (typeof text !== 'string' || !text) return null;
+  const global = flagRegex.global;
+  flagRegex.lastIndex = 0;
+  if (global) {
+    let m; while ((m = flagRegex.exec(text))) { if (isPrintableFlag(m[0])) { flagRegex.lastIndex = 0; return m[0]; } if (m.index === flagRegex.lastIndex) flagRegex.lastIndex++; }
+    flagRegex.lastIndex = 0; return null;
+  }
   const match = flagRegex.exec(text);
   flagRegex.lastIndex = 0;
-  return match ? match[0] : null;
+  return match && isPrintableFlag(match[0]) ? match[0] : null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1009,10 +1019,50 @@ export function analyzeFile(buf, flagRegex, filename = 'upload') {
 }
 
 /* ------------------------------------------------------------------ */
+/* Experience memory — the agent LEARNS from past solves.              */
+/* Each challenge is fingerprinted by which detectors fire; we remember */
+/* which technique won for that fingerprint and try it FIRST next time  */
+/* (pure speed-up — the flag is still fully recomputed & verified, so a  */
+/* learned hint can never produce a wrong answer). Persists via export/  */
+/* import so it survives restarts and accumulates across the platform.  */
+/* ------------------------------------------------------------------ */
+
+const _experience = new Map();            // fingerprint -> { methods: { name: count } }
+export function fingerprintChallenge(text, file) {
+  const t = String(text || ''); const f = [];
+  if (/\bn\s*[=:]/i.test(t) && /\bc\s*[=:]/i.test(t)) f.push('nec');
+  if (((t.match(/\b\d{1,10}\b/g) || []).filter(x => +x <= 0xffffffff).length) >= 624) f.push('ints624');
+  if (/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/.test(t)) f.push('jwt');
+  if (/\b[0-9a-f]{32}\b|\b[0-9a-f]{40}\b|\b[0-9a-f]{64}\b|\b[0-9a-f]{128}\b/i.test(t)) f.push('hash');
+  const nHex = (t.match(/\b[0-9a-f]{16,}\b/gi) || []).length;
+  if (nHex >= 2) f.push('multihex'); else if (nHex === 1) f.push('hex');
+  if (/^[A-Za-z0-9+/=_\-\s]+$/.test(t.trim()) && t.trim().length >= 12) f.push('b64ish');
+  if (/[A-Za-z]{20,}/.test(t)) f.push('letters');
+  if (file) f.push('file');
+  return f.sort().join('+') || 'plain';
+}
+export function recordSolve(fp, method) {
+  if (!fp || !method) return;
+  const e = _experience.get(fp) || { methods: {} };
+  e.methods[method] = (e.methods[method] || 0) + 1;
+  _experience.set(fp, e);
+}
+export function suggestMethods(fp) {
+  const e = _experience.get(fp); if (!e) return [];
+  return Object.entries(e.methods).sort((a, b) => b[1] - a[1]).map(x => x[0]);
+}
+export function exportExperience() { return Object.fromEntries([..._experience.entries()]); }
+export function importExperience(obj) {
+  if (!obj || typeof obj !== 'object') return;
+  for (const [k, v] of Object.entries(obj)) if (v && v.methods && typeof v.methods === 'object') _experience.set(k, { methods: { ...v.methods } });
+}
+export function experienceSize() { return _experience.size; }
+
+/* ------------------------------------------------------------------ */
 /* autoSolve — the "throw everything at it" engine.                    */
 /* Fingerprints the input and runs every applicable deterministic      */
-/* attack by itself, so most crypto/encoding/forensics challenges are  */
-/* solved with zero help from the model. Returns the first real flag.  */
+/* attack by itself (experience-ordered), so most crypto/encoding/      */
+/* forensics challenges are solved with zero help from the model.      */
 /* ------------------------------------------------------------------ */
 
 const pick = (text, reg) => { const m = String(text).match(reg); return m ? m[1] : null; };
@@ -1022,75 +1072,58 @@ export function autoSolve({ data = '', file = null, flagFormat } = {}) {
   const fmt = re.source;
   const text = String(data || '');
   const tried = [];
-  const run = (name, fn) => {
-    try {
-      const r = fn() || {};
-      const hit = findFlag(r.evidence || '', re) || findFlag(r.report || '', re);
-      tried.push(name + (hit ? ' ✔' : ''));
-      return hit;
-    } catch (err) { tried.push(`${name} ✗(${String(err?.message || err).slice(0, 36)})`); return null; }
-  };
-  const done = (flag, method) => ({ solved: true, flag, method,
-    report: `🏁 autoSolve حلّ التحدي عبر [${method}]: ${flag}\nجرّب: ${tried.join(', ')}`, evidence: `${flag}\n(method:${method})` });
+  // Run a tool, return its real flag hit (or null) — the flag is always re-derived
+  // from the tool's actual output, so nothing here can fabricate an answer.
+  const hitOf = fn => { try { const r = fn() || {}; return findFlag(r.evidence || '', re) || findFlag(r.report || '', re) || null; } catch { return null; } };
 
-  // 0. Flag already present verbatim.
-  let hit = findFlag(text, re); if (hit) return done(hit, 'direct');
-
-  // 1. RSA — detect n/e/c (decimal or hex), or multiple moduli for broadcast.
+  // Detectors computed once.
   const n = pick(text, /\bn\s*[=:]\s*(0x[0-9a-f]+|\d{3,})/i);
   const e = pick(text, /\be\s*[=:]\s*(0x[0-9a-f]+|\d+)/i);
   const c = pick(text, /\bc\s*[=:]\s*(0x[0-9a-f]+|\d{3,})/i);
   const ctHex = pick(text, /(?:ct|cipher(?:text)?)\s*[=:]?\s*["']?([0-9a-f]{8,})/i);
-  if (n && c) { hit = run('rsa', () => rsaSolve({ n, e, c })); if (hit) return done(hit, 'rsa'); }
-
-  // 2. MT19937 — 624+ consecutive 32-bit integers (+ optional ciphertext).
   const ints = (text.match(/\b\d{1,10}\b/g) || []).map(Number).filter(x => x >= 0 && x <= 0xffffffff);
-  if (ints.length >= 624) { hit = run('mt19937', () => mt19937Solve({ outputs: ints, count: 32, ciphertextHex: ctHex })); if (hit) return done(hit, 'mt19937'); }
-
-  // 3. JWT.
   const jwt = text.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/);
-  if (jwt) { hit = run('jwt', () => jwtTool({ token: jwt[0] })); if (hit) return done(hit, 'jwt'); }
-
-  // 4. Hash → dictionary.
   const hsh = text.match(/\b[0-9a-f]{32}\b|\b[0-9a-f]{40}\b|\b[0-9a-f]{64}\b|\b[0-9a-f]{128}\b/i);
-  if (hsh) { hit = run('hash', () => hashCrack({ hash: hsh[0], flagFormat: fmt })); if (hit) return done(hit, 'hash'); }
-
-  // 5. Auto multi-layer decode — on the whole text and each sizable token.
-  const tokens = [text.trim(), ...text.split(/[\s,]+/).filter(t => t.length >= 8)].slice(0, 25);
-  for (const tok of [...new Set(tokens)]) {
-    hit = run('auto_decode', () => autoDecode({ data: tok, flagFormat: fmt, maxDepth: 4 })); if (hit) return done(hit, 'auto_decode');
-  }
-
-  // 6. XOR on hex / raw blobs.
+  const tokenSet = [...new Set([text.trim(), ...text.split(/[\s,]+/).filter(t => t.length >= 8)].slice(0, 25))];
   const hexBlob = (text.match(/\b[0-9a-f]{16,}\b/i) || [])[0];
-  if (hexBlob) {
-    hit = run('xor-brute', () => xorBrute({ dataHex: hexBlob, flagFormat: fmt })); if (hit) return done(hit, 'xor-brute');
-    hit = run('xor-repeating', () => xorRepeating({ dataHex: hexBlob, flagFormat: fmt })); if (hit) return done(hit, 'xor-repeating');
-  }
-  hit = run('xor-brute-raw', () => xorBrute({ data: text, flagFormat: fmt })); if (hit) return done(hit, 'xor-brute');
-  hit = run('xor-repeating-raw', () => xorRepeating({ data: text, flagFormat: fmt })); if (hit) return done(hit, 'xor-repeating');
-
-  // 7. Classical ciphers.
-  hit = run('vigenere', () => vigenere({ data: text, flagFormat: fmt })); if (hit) return done(hit, 'vigenere');
-  hit = run('affine', () => affine({ data: text, flagFormat: fmt })); if (hit) return done(hit, 'affine');
-  if (/[A-Za-z]{20,}/.test(text)) { hit = run('substitution', () => substitution({ data: text, flagFormat: fmt })); if (hit) return done(hit, 'substitution'); }
-  // many-time-pad when several same-ish-length hex blobs are present.
   const hexBlobs = text.match(/\b[0-9a-f]{16,}\b/gi) || [];
-  if (hexBlobs.length >= 2) { hit = run('many-time-pad', () => manyTimePad({ ciphertexts: hexBlobs, flagFormat: fmt })); if (hit) return done(hit, 'many-time-pad'); }
+  const buf = file ? (Buffer.isBuffer(file) ? file : Buffer.from(file)) : null;
 
-  // 8. File forensics (strings / embedded data) + auto_decode of readable strings.
-  if (file) {
-    hit = run('analyze_file', () => analyzeFile(Buffer.isBuffer(file) ? file : Buffer.from(file), re)); if (hit) return done(hit, 'analyze_file');
-    try {
-      for (const s of extractStrings(Buffer.isBuffer(file) ? file : Buffer.from(file), 8).slice(0, 200)) {
-        hit = findFlag(s, re) || findFlag(autoDecode({ data: s, flagFormat: fmt, maxDepth: 3 }).evidence || '', re);
-        if (hit) { tried.push('file+auto_decode ✔'); return done(hit, 'file+auto_decode'); }
-      }
-    } catch { /* ignore */ }
+  // Each runner returns a verified flag string or null.
+  const runners = {
+    direct: () => findFlag(text, re),
+    rsa: () => (n && c) ? hitOf(() => rsaSolve({ n, e, c })) : null,
+    mt19937: () => ints.length >= 624 ? hitOf(() => mt19937Solve({ outputs: ints, count: 32, ciphertextHex: ctHex })) : null,
+    jwt: () => jwt ? hitOf(() => jwtTool({ token: jwt[0] })) : null,
+    hash: () => hsh ? hitOf(() => hashCrack({ hash: hsh[0], flagFormat: fmt })) : null,
+    auto_decode: () => { for (const tok of tokenSet) { const h = hitOf(() => autoDecode({ data: tok, flagFormat: fmt, maxDepth: 4 })); if (h) return h; } return null; },
+    'xor-brute': () => (hexBlob && hitOf(() => xorBrute({ dataHex: hexBlob, flagFormat: fmt }))) || hitOf(() => xorBrute({ data: text, flagFormat: fmt })),
+    'xor-repeating': () => (hexBlob && hitOf(() => xorRepeating({ dataHex: hexBlob, flagFormat: fmt }))) || hitOf(() => xorRepeating({ data: text, flagFormat: fmt })),
+    vigenere: () => hitOf(() => vigenere({ data: text, flagFormat: fmt })),
+    affine: () => hitOf(() => affine({ data: text, flagFormat: fmt })),
+    substitution: () => /[A-Za-z]{20,}/.test(text) ? hitOf(() => substitution({ data: text, flagFormat: fmt })) : null,
+    'many-time-pad': () => hexBlobs.length >= 2 ? hitOf(() => manyTimePad({ ciphertexts: hexBlobs, flagFormat: fmt })) : null,
+    file: () => {
+      if (!buf) return null;
+      const h = hitOf(() => analyzeFile(buf, re)); if (h) return h;
+      try { for (const s of extractStrings(buf, 8).slice(0, 200)) { const g = findFlag(s, re) || findFlag(autoDecode({ data: s, flagFormat: fmt, maxDepth: 3 }).evidence || '', re); if (g) return g; } } catch { /* ignore */ }
+      return null;
+    },
+  };
+  // Default order (cheap/high-signal first); experience moves proven winners ahead.
+  const DEFAULT_ORDER = ['direct', 'rsa', 'mt19937', 'jwt', 'hash', 'auto_decode', 'xor-brute', 'xor-repeating', 'vigenere', 'affine', 'substitution', 'many-time-pad', 'file'];
+  const fp = fingerprintChallenge(text, file);
+  const order = [...new Set([...suggestMethods(fp).filter(m => runners[m]), ...DEFAULT_ORDER])];
+
+  const done = (flag, method) => { recordSolve(fp, method); return { solved: true, flag, method, fingerprint: fp,
+    report: `🏁 autoSolve حلّ التحدي عبر [${method}]${suggestMethods(fp)[0] === method && tried.length === 0 ? ' (من الخبرة السابقة)' : ''}: ${flag}\nجرّب: ${tried.join(', ') || method}`, evidence: `${flag}\n(method:${method})` }; };
+
+  for (const name of order) {
+    const hit = runners[name](); tried.push(name + (hit ? ' ✔' : ''));
+    if (hit) return done(hit, name);
   }
-
-  return { solved: false, flag: null,
-    report: `autoSolve لم يجد flag تلقائياً. جرّب: ${tried.join(', ') || '(لا شيء مطابق)'}.\nاستخدم أدوات محدّدة يدوياً حسب نوع التحدي.`,
+  return { solved: false, flag: null, fingerprint: fp,
+    report: `autoSolve لم يجد flag تلقائياً (بصمة: ${fp}). جرّب: ${tried.join(', ') || '(لا شيء مطابق)'}.`,
     evidence: tried.join('\n') };
 }
 
@@ -1438,7 +1471,9 @@ export async function solveCtf(opts = {}) {
 
     if (name === 'submit') {
       const claimed = String(args.flag || '').trim();
-      const matchesFormat = Boolean(findFlag(claimed, flagRegex)) || Boolean(flagRegex.test(claimed));
+      // Must match the format as a PRINTABLE flag (findFlag enforces that) AND appear
+      // verbatim in real collected evidence. No test()-only shortcut.
+      const matchesFormat = Boolean(findFlag(claimed, flagRegex));
       flagRegex.lastIndex = 0;
       const inEvidence = claimed && evidencePool.includes(claimed);
       if (matchesFormat && inEvidence) {
@@ -1634,6 +1669,18 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
   })();
   // script sandbox: process/require are not reachable.
   truthy('script sandbox blocks process', /خطأ|undefined/.test(runScript({ code:'print(typeof process)' }).report) || runScript({ code:'print(typeof process)' }).evidence.includes('undefined'));
+  // Experience memory: solving teaches a fingerprint→method, exportable/importable.
+  (() => {
+    const inner = Buffer.from('CTF{learn_me}').toString('base64'); const outer = Buffer.from(inner).toString('base64');
+    const r1 = autoSolve({ data: outer, flagFormat: 'CTF{...}' });
+    truthy('experience: solved once', r1.solved && r1.flag === 'CTF{learn_me}');
+    const fp = fingerprintChallenge(outer, null);
+    truthy('experience: method recorded for fingerprint', suggestMethods(fp).includes('auto_decode'));
+    const snap = exportExperience();
+    truthy('experience: export is non-empty', Object.keys(snap).length > 0);
+    _experience.clear(); importExperience(snap);
+    truthy('experience: survives export→import', suggestMethods(fp).includes('auto_decode'));
+  })();
   // script tool solves a real reversing challenge using the sha256 helper (key from hash).
   (() => {
     const code = `

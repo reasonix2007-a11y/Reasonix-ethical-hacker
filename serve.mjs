@@ -9,7 +9,7 @@ import { exec, execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHmac, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { AI_MODELS, AI_SYSTEM_PROMPT, VALID_AI_PROVIDERS, aiProviderCall, buildAgentMessages, maskKey } from './ai-agent.mjs';
-import { CTF_SYSTEM_PROMPT, CTF_FILE_MAX_BYTES, CTF_MAX_STEPS_DEFAULT, CTF_MAX_STEPS_CAP, solveCtf } from './ctf-agent.mjs';
+import { CTF_SYSTEM_PROMPT, CTF_FILE_MAX_BYTES, CTF_MAX_STEPS_DEFAULT, CTF_MAX_STEPS_CAP, solveCtf, exportExperience, importExperience, experienceSize } from './ctf-agent.mjs';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 function loadLocalEnvironment() {
   if (process.env.NODE_ENV === 'production') return;
@@ -59,6 +59,22 @@ const IS_PRODUCTION = process.env.NODE_ENV === 'production' ||
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 const DATA_DIR = process.env.REASONIX_DATA_DIR ? path.resolve(process.env.REASONIX_DATA_DIR) : path.join(ROOT, 'data');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
+// Persisted CTF experience memory: the agent learns which technique wins per
+// challenge fingerprint and reuses it. Loaded at boot, saved (debounced) after jobs.
+const CTF_MEMORY_FILE = path.join(DATA_DIR, 'ctf-memory.json');
+let ctfMemorySaveTimer = null;
+async function loadCtfMemory() {
+  try { importExperience(JSON.parse(await readFile(CTF_MEMORY_FILE, 'utf8'))); }
+  catch (error) { if (error.code !== 'ENOENT') console.warn('CTF memory load skipped:', error.message); }
+}
+function saveCtfMemorySoon() {
+  if (ctfMemorySaveTimer) return;
+  ctfMemorySaveTimer = setTimeout(async () => {
+    ctfMemorySaveTimer = null;
+    try { await mkdir(DATA_DIR, { recursive: true }); await writeFile(CTF_MEMORY_FILE, JSON.stringify(exportExperience()), { mode: 0o600 }); }
+    catch (error) { console.warn('CTF memory save failed:', error.message); }
+  }, 3000);
+}
 const sessions = new Map();
 const ctfJobs = new Map();            // jobId -> { email, status, steps, solved, flag, reason, startedAt, finishedAt }
 const CTF_JOB_TTL_MS = 30 * 60_000;
@@ -423,7 +439,7 @@ async function authRoute(req, res, pathname) {
         job.status = 'error';
         job.reason = String(error?.message || error).slice(0, 300);
         job.steps.push({ type: 'error', message: job.reason, at: Date.now() });
-      } finally { job.finishedAt = Date.now(); }
+      } finally { job.finishedAt = Date.now(); saveCtfMemorySoon(); }
     })();
 
     return sendJson(res, 200, { jobId, provider, model: AI_MODELS[provider], maxSteps, unlimited });
@@ -704,6 +720,8 @@ const server = http.createServer(async (req, res) => {
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
 await initializeEncryptedUserStore();
+await loadCtfMemory();
+if (experienceSize()) console.log(`CTF experience memory: ${experienceSize()} fingerprint(s) loaded.`);
 server.listen(PORT, process.env.HOST || (IS_PRODUCTION ? '0.0.0.0' : '127.0.0.1'), () => {
   console.log(`http://127.0.0.1:${PORT}`);
   // تشغيل خادم الفحص الحقيقي تلقائياً — الواجهة تستخدمه إن كان متاحاً
