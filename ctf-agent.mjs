@@ -13,7 +13,7 @@
 
 import zlib from 'node:zlib';
 import { Buffer } from 'node:buffer';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import vm from 'node:vm';
 
 export const CTF_MAX_STEPS_DEFAULT = 14;
@@ -81,8 +81,8 @@ export function findFlag(text, flagRegex) {
 /* Deterministic decoders (crypto / encoding category)                */
 /* ------------------------------------------------------------------ */
 
-const SCHEME_LIST = ['base64', 'base64url', 'base32', 'base58', 'hex', 'url', 'rot13', 'rot47', 'atbash',
-  'binary', 'decimal', 'morse', 'reverse', 'gzip', 'zlib', 'ascii85', 'utf16'];
+const SCHEME_LIST = ['base64', 'base64url', 'base32', 'base58', 'base62', 'hex', 'url', 'rot13', 'rot47', 'atbash',
+  'binary', 'decimal', 'morse', 'reverse', 'gzip', 'zlib', 'ascii85', 'utf16', 'qp', 'html'];
 
 const MORSE = {
   '.-':'A','-...':'B','-.-.':'C','-..':'D','.':'E','..-.':'F','--.':'G','....':'H','..':'I',
@@ -125,6 +125,14 @@ function base58Decode(input) {
   return Buffer.from(bytes.reverse());
 }
 
+function base62Decode(input) {
+  const AL = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+  const s = String(input).trim(); let x = 0n;
+  for (const ch of s) { const v = AL.indexOf(ch); if (v < 0) throw new Error(`حرف Base62 غير صالح: ${ch}`); x = x * 62n + BigInt(v); }
+  let h = x.toString(16); if (h.length % 2) h = '0' + h;
+  return Buffer.from(h === '0' ? '' : h, 'hex');
+}
+
 function ascii85Decode(input) {
   let s = String(input).replace(/^<~/, '').replace(/~>$/, '').replace(/\s+/g, '');
   const out = []; let tuple = [];
@@ -157,6 +165,12 @@ export function decode(scheme, data, key = '') {
     case 'base64url': return Buffer.from(text.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, ''), 'base64').toString('utf8');
     case 'base32': return base32Decode(text).toString('utf8');
     case 'base58': return base58Decode(text).toString('utf8');
+    case 'base62': return base62Decode(text).toString('utf8');
+    case 'qp': case 'quoted-printable': return text.replace(/=\r?\n/g, '').replace(/=([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    case 'html': case 'htmlentities': return text
+      .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+      .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+      .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#?apos;|&apos;/g, "'");
     case 'hex': {
       const h = text.replace(/0x/gi, '').replace(/[\s:,]+/g, '');
       if (!/^[0-9a-f]*$/i.test(h) || h.length % 2) throw new Error('سلسلة hex غير صالحة');
@@ -513,8 +527,8 @@ export function mt19937Solve({ outputs, count = 16, ciphertextHex } = {}) {
 /* "peel the layers" challenges without needing the model to guess.    */
 /* ------------------------------------------------------------------ */
 
-const AUTO_SCHEMES = ['base64', 'base64url', 'base32', 'base58', 'hex', 'url', 'rot13', 'rot47',
-  'atbash', 'binary', 'decimal', 'morse', 'reverse', 'ascii85', 'gzip', 'zlib'];
+const AUTO_SCHEMES = ['base64', 'base64url', 'base32', 'base58', 'base62', 'hex', 'url', 'rot13', 'rot47',
+  'atbash', 'binary', 'decimal', 'morse', 'reverse', 'ascii85', 'gzip', 'zlib', 'qp', 'html'];
 const isPrintable = s => typeof s === 'string' && s.length > 0 && /^[\x09\x0a\x0d\x20-\x7e]*$/.test(s);
 
 export function autoDecode({ data, flagFormat, maxDepth = 5 } = {}) {
@@ -886,6 +900,99 @@ export function discreteLog({ g, h, p, order } = {}) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Elliptic-curve discrete log (weak ECC): k·G = Q on y²=x³+ax+b mod p */
+/* via Baby-step Giant-step. For small / smooth-order curves (CTF).    */
+/* ------------------------------------------------------------------ */
+
+// Short-Weierstrass point ops over F_p. Point: null = identity, or [x, y] (BigInt).
+function ecAdd(P, Q, a, p) {
+  if (P === null) return Q;
+  if (Q === null) return P;
+  const [x1, y1] = P, [x2, y2] = Q;
+  if (x1 === x2 && (y1 + y2) % p === 0n) return null;
+  let m;
+  if (x1 === x2 && y1 === y2) m = (3n * x1 * x1 + a) * modinv(2n * y1 % p === 0n ? p : (2n * y1), p) % p;
+  else m = ((y2 - y1 + p) % p) * modinv(((x2 - x1) % p + p) % p, p) % p;
+  m = ((m % p) + p) % p;
+  const x3 = ((m * m - x1 - x2) % p + p) % p;
+  const y3 = ((m * (x1 - x3) - y1) % p + p) % p;
+  return [x3, y3];
+}
+function ecMul(k, P, a, p) {
+  let R = null, base = P; k = ((k % (p * p)) + (p * p)) % (p * p); // k non-negative
+  while (k > 0n) { if (k & 1n) R = ecAdd(R, base, a, p); base = ecAdd(base, base, a, p); k >>= 1n; }
+  return R;
+}
+const ecKey = P => P === null ? 'O' : `${P[0]},${P[1]}`;
+export function eccSolve({ p, a, b, Gx, Gy, Qx, Qy, order } = {}) {
+  const P = toBigInt(p), A = toBigInt(a ?? 0), B = toBigInt(b ?? 0);
+  const G = [toBigInt(Gx), toBigInt(Gy)], Q = [toBigInt(Qx), toBigInt(Qy)];
+  // sanity: both points on the curve
+  const onCurve = pt => ((pt[1] * pt[1] - (pt[0] * pt[0] * pt[0] + A * pt[0] + B)) % P + P) % P === 0n;
+  if (!onCurve(G) || !onCurve(Q)) throw new Error('نقطة ليست على المنحنى — تحقّق من p/a/b/النقاط.');
+  const N = (order != null && String(order).trim()) ? toBigInt(order) : P + 1n + 2n * isqrt(P); // Hasse upper bound if order unknown
+  const m = isqrt(N) + 1n;
+  if (m > 5_000_000n) throw new Error('رتبة المنحنى أكبر من قدرة BSGS هنا.');
+  // baby steps: j·G
+  const table = new Map(); let jg = null;
+  for (let j = 0n; j <= m; j++) { table.set(ecKey(jg), j); jg = ecAdd(jg, G, A, P); }
+  // giant steps: Q - i·(m·G)
+  const mG = ecMul(m, G, A, P);
+  const negmG = mG === null ? null : [mG[0], (P - mG[1]) % P];
+  let gamma = Q;
+  for (let i = 0n; i <= m; i++) {
+    const hit = table.get(ecKey(gamma));
+    if (hit !== undefined) { const k = (i * m + hit); return { report: `✔ ECDLP: k = ${k} (تحقّق: k·G = ${ecKey(ecMul(k, G, A, P))}, Q = ${ecKey(Q)})`, evidence: `${k}` }; }
+    gamma = ecAdd(gamma, negmG, A, P);
+  }
+  throw new Error('لم يُعثر على ECDLP ضمن الحدود.');
+}
+
+/* ------------------------------------------------------------------ */
+/* Padding-oracle (CBC) decryption. Given an oracle that reveals whether  */
+/* a ciphertext has valid PKCS#7 padding, recover the plaintext with no  */
+/* key. `oracle(ctHex) -> Promise<bool>`; the HTTP wiring lives in the    */
+/* agent dispatch. Interactive — needs a live oracle, so it's honest     */
+/* about the many requests it makes.                                     */
+/* ------------------------------------------------------------------ */
+export async function paddingOracleDecrypt({ ciphertextHex, blockSize = 16, oracle, onProgress } = {}) {
+  if (typeof oracle !== 'function') throw new Error('يلزم oracle(ctHex)->bool.');
+  const ct = Buffer.from(String(ciphertextHex).replace(/[^0-9a-f]/gi, ''), 'hex');
+  const bs = parseInt(blockSize, 10) || 16;
+  if (ct.length % bs !== 0 || ct.length < 2 * bs) throw new Error('طول النص المشفّر غير صالح (يجب مضاعف حجم الكتلة و≥ كتلتين، مع IV).');
+  const nblocks = ct.length / bs;
+  const plain = Buffer.alloc(ct.length - bs);
+  for (let blk = 1; blk < nblocks; blk++) {
+    const prev = ct.subarray((blk - 1) * bs, blk * bs);
+    const cur = ct.subarray(blk * bs, (blk + 1) * bs);
+    const inter = Buffer.alloc(bs);              // D(cur): intermediate state
+    const forged = Buffer.alloc(bs);
+    for (let pad = 1; pad <= bs; pad++) {
+      const idx = bs - pad;
+      for (let i = idx + 1; i < bs; i++) forged[i] = inter[i] ^ pad;
+      let found = false;
+      for (let g = 0; g < 256; g++) {
+        forged[idx] = g;
+        if (await oracle(Buffer.concat([forged, cur]).toString('hex'))) {
+          if (pad === 1) {                         // guard: ensure it's really pad=0x01
+            const t2 = Buffer.from(forged); t2[idx - 1] ^= 0xff;
+            if (!(await oracle(Buffer.concat([t2, cur]).toString('hex')))) continue;
+          }
+          inter[idx] = g ^ pad; found = true; break;
+        }
+      }
+      if (!found) throw new Error(`لا بايت padding صالح عند الكتلة ${blk} الموضع ${idx} — تحقّق من كاشف صحّة الـpadding.`);
+    }
+    for (let i = 0; i < bs; i++) plain[(blk - 1) * bs + i] = inter[i] ^ prev[i];
+    if (typeof onProgress === 'function') try { onProgress(blk, nblocks - 1); } catch { /* ignore */ }
+  }
+  // strip PKCS#7 padding
+  const padLen = plain[plain.length - 1];
+  const out = (padLen >= 1 && padLen <= bs) ? plain.subarray(0, plain.length - padLen) : plain;
+  return { plaintext: out };
+}
+
+/* ------------------------------------------------------------------ */
 /* JWT (web/crypto): decode, alg=none forge, weak-secret brute.        */
 /* ------------------------------------------------------------------ */
 
@@ -1232,6 +1339,8 @@ export const CTF_SYSTEM_PROMPT = [
   '• {"thought":"...","action":"ecb","args":{"dataHex":"..."}} — يكشف نمط ECB (كتل 16 بايت مكرّرة).',
   '• {"thought":"...","action":"mtp","args":{"ciphertexts":["hex1","hex2",...]}} — many-time-pad: يستعيد النصوص عند إعادة استخدام نفس مفتاح التدفّق/الـnonce.',
   '• {"thought":"...","action":"dlog","args":{"g":"...","h":"...","p":"...","order":"(اختياري)"}} — يحل اللوغاريتم المنفصل g^x≡h mod p (Diffie-Hellman ضعيف) عبر BSGS.',
+  '• {"thought":"...","action":"ecc","args":{"p":"...","a":"...","b":"...","Gx":"...","Gy":"...","Qx":"...","Qy":"...","order":"(اختياري)"}} — يحل ECDLP (k·G=Q) على منحنى بيضوي ضعيف عبر BSGS.',
+  '• {"thought":"...","action":"padding_oracle","args":{"ciphertextHex":"IV+الكتل","url":"http://.../{ct}","method":"POST","body":"(قالب فيه {ct})","validWhen":"200 أو regex"}} — هجوم padding oracle على CBC: يفك النص بلا مفتاح باستخدام خدمة تكشف صحّة الـpadding. {ct} يُستبدل بالنص المزوّر.',
   '• {"thought":"...","action":"rsa","args":{...}} — بالإضافة للأساسي، يدعم: الجذر التكعيبي (e صغير)، المعامل المشترك (e2,c2)، العامل المشترك (n2)، وHåstad (n و c كمصفوفات/قوائم).',
   '• {"thought":"...","action":"jwt","args":{"token":"xxx.yyy.zzz","secrets":"(اختياري)"}} — يفك JWT، يقترح تزوير alg=none، ويخمّن سر HS256 الضعيف.',
   '• {"thought":"...","action":"hash","args":{"hash":"md5/sha1/sha256 hex","wordlist":"(اختياري)"}} — يحدّد نوع الهاش ويكسره بقاموس.',
@@ -1347,6 +1456,25 @@ async function runTool(action, args, ctx) {
     case 'dlog': case 'discrete_log': {
       const r = discreteLog(args || {});
       return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'ecc': case 'ecdlp': {
+      const r = eccSolve(args || {});
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'padding_oracle': case 'padding': {
+      const { ciphertextHex, blockSize = 16, url, method = 'POST', body: bodyTemplate, headers, validWhen } = args || {};
+      if (!url || !ciphertextHex) return { observation: 'padding_oracle يتطلب url و ciphertextHex (و validWhen لكشف صحّة الـpadding).', evidence: '' };
+      const oracle = async ctHex => {
+        const target = String(url).replace(/\{ct\}/g, ctHex);
+        const sentBody = bodyTemplate ? String(bodyTemplate).replace(/\{ct\}/g, ctHex) : undefined;
+        const r = await httpRequest({ url: target, method, headers, body: sentBody, baseUrl: ctx.target || undefined });
+        if (validWhen == null) return r.status >= 200 && r.status < 300;        // default: 2xx = valid pad
+        if (/^\d{3}$/.test(String(validWhen))) return r.status === Number(validWhen);
+        try { return new RegExp(String(validWhen)).test(r.report); } catch { return r.report.includes(String(validWhen)); }
+      };
+      const r = await paddingOracleDecrypt({ ciphertextHex, blockSize, oracle });
+      const s = r.plaintext.toString('latin1');
+      return { observation: `فك padding-oracle:\n${s.slice(0, OBS_TEXT_CAP)}`, evidence: `${s}\n${r.plaintext.toString('hex')}` };
     }
     case 'jwt': {
       const r = jwtTool(args || {});
@@ -1633,8 +1761,21 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
   })();
   // Hash dictionary crack.
   truthy('hash md5 dict crack', hashCrack({ hash: createHash('md5').update('password').digest('hex') }).report.includes('password'));
-  // base58.
+  // base58 / base62 / quoted-printable / html entities.
   eq('base58 decode', decode('base58', '2NEpo7TZRRrLZSi2U'), 'Hello World!');
+  const b62enc = s => { const AL = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'; let x = 0n; for (const b of Buffer.from(s)) x = x * 256n + BigInt(b); let o = ''; while (x > 0n) { o = AL[Number(x % 62n)] + o; x /= 62n; } return o || '0'; };
+  eq('base62 decode', decode('base62', b62enc('CTF{b62}')), 'CTF{b62}');
+  eq('quoted-printable', decode('qp', 'CTF=7Bqp=7D'), 'CTF{qp}');
+  eq('html entities', decode('html', '&#67;&#84;&#70;&#x7b;h&amp;i&#x7d;'), 'CTF{h&i}');
+  // ECC ECDLP on a tiny curve: y²=x³+2x+2 mod 17, G=(5,1), order 19, k=9.
+  (() => {
+    const p=17n,a=2n; const inv=(x)=>{x=((x%p)+p)%p;for(let i=1n;i<p;i++)if(x*i%p===1n)return i;return 1n;};
+    const add=(P,Q)=>{ if(!P)return Q; if(!Q)return P; const [x1,y1]=P,[x2,y2]=Q; if(x1===x2&&(y1+y2)%p===0n)return null; let m; if(x1===x2&&y1===y2)m=(3n*x1*x1+a)*inv(2n*y1)%p; else m=((y2-y1+p)%p)*inv(((x2-x1)%p+p)%p)%p; m=((m%p)+p)%p; const x3=((m*m-x1-x2)%p+p)%p,y3=((m*(x1-x3)-y1)%p+p)%p; return [x3,y3]; };
+    const mul=(k,P)=>{let R=null,b=P;while(k>0n){if(k&1n)R=add(R,b);b=add(b,b);k>>=1n;}return R;};
+    const G=[5n,1n]; const Q=mul(9n,G);
+    const r=eccSolve({ p:'17',a:'2',b:'2',Gx:'5',Gy:'1',Qx:Q[0].toString(),Qy:Q[1].toString(),order:'19' });
+    truthy('ecc ECDLP recovers k=9', r.evidence.trim()==='9');
+  })();
   // autoSolve: detects RSA from free-text n/e/c (plaintext "A", matched by a regex format).
   truthy('autoSolve → RSA from text', autoSolve({ data: 'n = 3233\ne = 17\nc = 2790', flagFormat: '[A-Z]' }).solved);
   // autoSolve: layered base64 encoding.
@@ -1759,6 +1900,17 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
     const res2 = await solveCtf({ flagFormat: 'flag{...}', callModel: async () => ({ ok: true, text: scripted2[j++] }) });
     truthy('honesty gate rejects fabricated flag', !res2.solved);
     truthy('rejected step recorded', res2.steps.some(s => s.type === 'rejected'));
+
+    // Padding oracle: recover plaintext from a real AES-128-CBC oracle (no key).
+    {
+      const key = randomBytes(16), iv = randomBytes(16);
+      const pt = Buffer.from('CTF{padding_oracle_pwned}');
+      const cipher = createCipheriv('aes-128-cbc', key, iv); const bodyEnc = Buffer.concat([cipher.update(pt), cipher.final()]);
+      const full = Buffer.concat([iv, bodyEnc]);
+      const oracle = async hex => { const d = Buffer.from(hex, 'hex'); const ivb = d.subarray(0, 16), ctb = d.subarray(16); try { const dec = createDecipheriv('aes-128-cbc', key, ivb); dec.setAutoPadding(true); dec.update(ctb); dec.final(); return true; } catch { return false; } };
+      const r = await paddingOracleDecrypt({ ciphertextHex: full.toString('hex'), blockSize: 16, oracle });
+      truthy('padding oracle recovers plaintext', r.plaintext.toString('latin1') === 'CTF{padding_oracle_pwned}');
+    }
 
     console.log(`\n${fail === 0 ? '✅ ALL PASS' : '❌ FAILURES'} — ${pass} passed, ${fail} failed`);
     process.exit(fail === 0 ? 0 : 1);
