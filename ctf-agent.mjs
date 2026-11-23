@@ -1579,7 +1579,8 @@ export const CTF_SYSTEM_PROMPT = [
   '• {"thought":"...","action":"scan","args":{}} — يشغّل فاحص المنصة على الهدف (استطلاع + اكتشاف ثغرات) ويعيد ملخصاً. مفيد للبداية في تحديات الويب.',
   '• {"thought":"...","action":"search","args":{"pattern":"regex"}} — يبحث بتعبير نمطي داخل كل الأدلة المجمّعة حتى الآن.',
   '• {"thought":"...","action":"submit","args":{"flag":"الـflag"}} — أعلن الـflag النهائي. لن يُقبل إلا إذا طابق الصيغة المطلوبة وظهر فعلاً داخل الأدلة المجمّعة.',
-  '• {"thought":"...","action":"give_up","args":{"reason":"..."}} — إذا استحال التقدم، اشرح السبب بصدق وما جربته.',
+  '• {"thought":"...","action":"give_up","args":{"reason":"..."}} — الملاذ الأخير فقط بعد تجربة كل الأدوات بما فيها "script". لا تستسلم ما دامت هناك أداة لم تُجرَّب.',
+  'مبدأ أساسي: لا توجد حالة "لا أداة لها" — لأي تحدٍّ غير قياسي استخدم "script" واكتب كوداً يحلّه (عكس دالة، رياضيات، تحويل بايتات). جرّب أدوات مختلفة بالتتابع ولا تكرّر نفس الخطوة الفاشلة. لكن لا تُعلن flag إلا إذا طابق الصيغة وظهر في دليل حقيقي — الصدق فوق كل شيء.',
   'قواعد صارمة: لا تختلق flag أبداً؛ يجب أن يأتي من أدلة حقيقية جمعتها الأدوات. إذا فشلت أداة، اقرأ الخطأ وجرّب مدخلاً مختلفاً. فكّر بمنهجية: استطلع، كوّن فرضية، اختبرها بأداة، لاحظ، كرّر.',
   'للتشفير: جرّب عدة مخططات بالتسلسل (base64 ثم hex ثم rot13…). للويب: جرّب حقن المعاملات، تجاوز المصادقة، IDOR، LFI، كشف المسارات. للملفات: حلّل أولاً ثم فك أي بيانات مدمجة.',
   'للـReversing/التشفير المخصّص (دالة check()/encode() معطاة، أو عمليات بت/ضرب/XOR مخصّصة): لا تحسب يدوياً في رأسك — اكتب كود JavaScript يعكس العملية واستدعِ action "script". هذا أقوى أدواتك للتحديات غير القياسية.',
@@ -1806,6 +1807,13 @@ export async function solveCtf(opts = {}) {
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const sigCounts = new Map();            // repeated-action detector
+  // Every approach the agent can take. On a stall we steer it to an UNTRIED one
+  // (and to `script`, the universal tool for any novel case) instead of giving up —
+  // so it keeps finding solutions on its own without new tools being hand-added.
+  const ALL_APPROACHES = ['solve', 'auto_decode', 'rsa', 'mt19937', 'xor', 'vigenere', 'affine', 'substitution',
+    'ecb', 'mtp', 'dlog', 'ecc', 'rabin', 'crt', 'jwt', 'hash', 'length_ext', 'padding_oracle', 'http', 'scan', 'search', 'script'];
+  const triedTools = new Set();
+  const untried = () => ALL_APPROACHES.filter(t => !triedTools.has(t));
   let lastEvidenceLen = evidencePool.length, noProgress = 0;
   for (let i = 0; i < maxSteps; i++) {
     if (Date.now() > deadline) {
@@ -1861,11 +1869,21 @@ export async function solveCtf(opts = {}) {
     }
 
     if (name === 'give_up') {
+      // Don't accept surrender while untried approaches remain — steer to one (esp.
+      // `script`, which can solve any novel case). Only give up once truly exhausted.
+      const left = untried();
+      if (left.length) {
+        emit({ type: 'thought', thought, message: `رفض الاستسلام — بقيت أدوات لم تُجرَّب: ${left.slice(0, 8).join(', ')}` });
+        messages.push({ role: 'assistant', content: JSON.stringify(action).slice(0, 800) });
+        messages.push({ role: 'user', content: `لا تستسلم. لم تجرّب بعد: ${left.join(', ')}. إن كانت الحالة غير قياسية، استخدم action "script" واكتب كوداً مخصّصاً يحلّها (لديك sha256/md5/hmac ومحوّلات البايتات). اختر أداة لم تُجرَّب وأعِد خطوة JSON واحدة.` });
+        continue;
+      }
       emit({ type: 'give_up', thought, message: String(args.reason || '').slice(0, 500) });
       return { solved: false, flag: null, steps, reason: 'agent-gave-up' };
     }
 
     // Execute a real tool.
+    triedTools.add(name);
     let result;
     try { result = await runTool(name, args, ctx); }
     catch (err) { result = { observation: `خطأ في الأداة (${name}): ${String(err?.message || err).slice(0, 300)}`, evidence: '' }; }
@@ -1886,22 +1904,26 @@ export async function solveCtf(opts = {}) {
     const sig = `${name}:${JSON.stringify(args).slice(0, 300)}`;
     sigCounts.set(sig, (sigCounts.get(sig) || 0) + 1);
     if (evidencePool.length > lastEvidenceLen) { lastEvidenceLen = evidencePool.length; noProgress = 0; } else noProgress++;
-    if (sigCounts.get(sig) >= 5) {
-      emit({ type: 'exhausted', message: `توقّف: النموذج كرّر نفس الخطوة (${name}) دون تقدّم. جرّب أداة مختلفة أو مفتاح نموذج أقوى.` });
-      return { solved: false, flag: null, steps, reason: 'stuck-repeating' };
-    }
-    if (unlimited && noProgress >= 16) {
-      emit({ type: 'exhausted', message: 'توقّف: ١٦ خطوة دون أي دليل جديد — النموذج عالق. جرّب مفتاح نموذج أقوى أو أداة محدّدة.' });
-      return { solved: false, flag: null, steps, reason: 'stuck-no-progress' };
+    const repeats = sigCounts.get(sig);
+    const stalled = repeats >= 3 || (unlimited && noProgress >= 12);
+    // Only truly stop when EVERY approach has been tried and still no progress — and
+    // even then it's an honest "couldn't solve", never a fabricated flag.
+    if (stalled && untried().length === 0) {
+      emit({ type: 'exhausted', message: `توقّف بصدق: جُرِّبت كل الأدوات دون العثور على flag مؤكد. (قد يحتاج مفتاح نموذج أقوى لحالات reversing المعقّدة).` });
+      return { solved: false, flag: null, steps, reason: 'exhausted-all-tools' };
     }
 
     messages.push({ role: 'assistant', content: JSON.stringify(action).slice(0, 1500) });
-    // Escalating anti-repeat nudge: if this exact step repeated, push the model to
-    // CHANGE approach (with its last output) instead of resending the same thing.
-    const repeats = sigCounts.get(sig);
-    const followUp = repeats >= 2
-      ? `كرّرت نفس الخطوة (${name}) ${repeats} مرّات وهي لا تُنتج الـflag. **لا تُعد نفس المدخل.** غيّر المنهج: نتيجتك السابقة كانت:\n${String(result.observation).slice(0, 1500)}\n\nإن كانت أداة script: صحّح منطق العكس أو اطبع القيم الوسطية لتفحصها. أو جرّب أداة مختلفة تماماً (auto_decode / solve / أداة الكريبتو المناسبة). أعِد خطوة JSON واحدة بمنهج جديد.`
-      : `نتيجة الأداة (${name}):\n${String(result.observation).slice(0, OBS_TEXT_CAP)}\n\nأعِد خطوتك التالية ككائن JSON واحد فقط.`;
+    // On a stall, steer to an UNTRIED approach instead of stopping; otherwise relay the result.
+    let followUp;
+    if (stalled) {
+      const left = untried();
+      followUp = `الخطوة (${name}) تكرّرت/لم تتقدّم. **لا تُعد نفس المدخل.** نتيجتك الأخيرة:\n${String(result.observation).slice(0, 1200)}\n\nجرّب أداة لم تُستخدَم بعد: ${left.join(', ')}. للحالات غير القياسية استخدم action "script" بكود مخصّص (متاح sha256/md5/hmac ومحوّلات بايتات). أعِد خطوة JSON واحدة بأداة جديدة.`;
+    } else if (repeats >= 2) {
+      followUp = `كرّرت (${name}) ${repeats} مرّات بلا نتيجة. غيّر المنهج — نتيجتك السابقة:\n${String(result.observation).slice(0, 1200)}\n\nصحّح الكود أو جرّب أداة مختلفة. أعِد خطوة JSON واحدة.`;
+    } else {
+      followUp = `نتيجة الأداة (${name}):\n${String(result.observation).slice(0, OBS_TEXT_CAP)}\n\nأعِد خطوتك التالية ككائن JSON واحد فقط.`;
+    }
     messages.push({ role: 'user', content: followUp });
   }
 
