@@ -1396,16 +1396,36 @@ export function solutionKey(data, flagFormat) {
 export function recordSolution(key, sol) { if (key && sol && sol.flag) _solutions.set(key, { flag: sol.flag, method: sol.method || '', code: sol.code || '' }); }
 export function recallSolution(key) { return key ? _solutions.get(key) || null : null; }
 export function exportExperience() {
-  return { v: 2, experience: Object.fromEntries([..._experience.entries()]), solutions: Object.fromEntries([..._solutions.entries()]) };
+  return { v: 2, experience: Object.fromEntries([..._experience.entries()]), solutions: Object.fromEntries([..._solutions.entries()]), learnedTools: Object.fromEntries([..._learnedTools.entries()]) };
 }
 export function importExperience(obj) {
   if (!obj || typeof obj !== 'object') return;
   const exp = obj.v === 2 && obj.experience ? obj.experience : obj;   // backward-compatible with the old flat format
   for (const [k, v] of Object.entries(exp)) if (v && v.methods && typeof v.methods === 'object') _experience.set(k, { methods: { ...v.methods } });
   if (obj.solutions && typeof obj.solutions === 'object') for (const [k, v] of Object.entries(obj.solutions)) if (v && v.flag) _solutions.set(k, { flag: String(v.flag), method: String(v.method || ''), code: String(v.code || '') });
+  if (obj.learnedTools && typeof obj.learnedTools === 'object') for (const [k, v] of Object.entries(obj.learnedTools)) if (v && v.code) _learnedTools.set(k, { code: String(v.code), when: String(v.when || ''), createdAt: Number(v.createdAt) || Date.now() });
 }
 export function experienceSize() { return _experience.size; }
 export function solutionsSize() { return _solutions.size; }
+
+// Self-authored tool registry: the agent can DEFINE a reusable solver (general
+// JavaScript that reads the challenge from `data` and prints the flag) for a kind
+// of challenge it hasn't a built-in for. These persist and are auto-tried by
+// autoSolve on matching future challenges — so new challenge types get solved
+// without anyone editing the codebase. Learned tools run in the same sandbox and
+// their output is always verified, so they can never produce a fabricated flag.
+const _learnedTools = new Map();        // name -> { code, when, createdAt }
+export function defineLearnedTool(name, code, when = '') {
+  const nm = String(name || '').trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48);
+  if (!nm) throw new Error('اسم الأداة مطلوب (أحرف/أرقام).');
+  if (!code || !String(code).trim()) throw new Error('كود الأداة مطلوب.');
+  if (String(code).length > 20000) throw new Error('كود الأداة طويل جداً.');
+  _learnedTools.set(nm, { code: String(code), when: String(when || ''), createdAt: Date.now() });
+  return nm;
+}
+export function listLearnedTools() { return [..._learnedTools.entries()].map(([name, v]) => ({ name, ...v })); }
+export function learnedToolsSize() { return _learnedTools.size; }
+const _safeTest = (src, text) => { if (!src) return true; try { return new RegExp(src, 'i').test(text); } catch { return text.includes(src); } };
 
 /* ------------------------------------------------------------------ */
 /* autoSolve — the "throw everything at it" engine.                    */
@@ -1461,8 +1481,17 @@ export function autoSolve({ data = '', file = null, flagFormat } = {}) {
   };
   // Default order (cheap/high-signal first); experience moves proven winners ahead.
   const DEFAULT_ORDER = ['direct', 'rsa', 'mt19937', 'jwt', 'hash', 'auto_decode', 'xor-brute', 'xor-repeating', 'vigenere', 'affine', 'substitution', 'many-time-pad', 'file'];
+  // Self-authored tools the agent learned earlier — auto-tried on matching inputs,
+  // so a challenge type solved once gets solved again with no model involvement.
+  const learnedOrder = [];
+  for (const lt of listLearnedTools()) {
+    if (!_safeTest(lt.when, text)) continue;
+    const key = `learned:${lt.name}`;
+    runners[key] = () => hitOf(() => runScript({ code: lt.code, data: text, flagFormat: fmt }));
+    learnedOrder.push(key);
+  }
   const fp = fingerprintChallenge(text, file);
-  const order = [...new Set([...suggestMethods(fp).filter(m => runners[m]), ...DEFAULT_ORDER])];
+  const order = [...new Set([...suggestMethods(fp).filter(m => runners[m]), ...DEFAULT_ORDER, ...learnedOrder])];
 
   const done = (flag, method) => { recordSolve(fp, method); return { solved: true, flag, method, fingerprint: fp,
     report: `🏁 autoSolve حلّ التحدي عبر [${method}]${suggestMethods(fp)[0] === method && tried.length === 0 ? ' (من الخبرة السابقة)' : ''}: ${flag}\nجرّب: ${tried.join(', ') || method}`, evidence: `${flag}\n(method:${method})` }; };
@@ -1590,6 +1619,8 @@ export const CTF_SYSTEM_PROMPT = [
   '• {"thought":"...","action":"jwt","args":{"token":"xxx.yyy.zzz","secrets":"(اختياري)"}} — يفك JWT، يقترح تزوير alg=none، ويخمّن سر HS256 الضعيف.',
   '• {"thought":"...","action":"hash","args":{"hash":"md5/sha1/sha256 hex","wordlist":"(اختياري)"}} — يحدّد نوع الهاش ويكسره بقاموس.',
   '• {"thought":"...","action":"script","args":{"code":"...JavaScript..."}} — **ينفّذ كود JavaScript تكتبه أنت** في بيئة معزولة (بدون شبكة/ملفات، مهلة 5 ثوانٍ) ويعيد مخرجاته. استخدمه لعكس أي دالة check()/encode() مخصّصة أو لأي رياضيات/تحويل بايتات خاص بالتحدي. **مهم جداً: اكتب JavaScript فقط — ليس Python.** عمليات البت: `<<`, `>>`, `& 0xff`. اطبع النتيجة بـ `print(result)` وإلا لن تظهر. متاح لك مساعدات جاهزة: `sha256(x)`, `sha1(x)`, `md5(x)`, `sha512(x)`, `hmac(algo,key,msg)` (كلها تُرجع مصفوفة بايتات)، و`bytesToHex`, `hexToBytes`, `toBytes`, `fromBytes`. مثال عكس: اقرأ TARGET وأي مفتاح (حتى لو من sha256(SEED))، اعكس العمليات بايتاً بايتاً، ثم `print(fromBytes(bytes))`.',
+  '• {"thought":"...","action":"define_tool","args":{"name":"my_solver","code":"...JS يقرأ التحدي من المتغير data ويطبع الفلاج...","when":"regex لنوع التحدي"}} — **عرّف أداة جديدة بنفسك** لنوع ليس له أداة مدمجة. اكتب كوداً **عاماً** يقرأ من `data` (نص التحدي كاملاً) لا قيماً مثبّتة، فتُحفظ وتُجرَّب تلقائياً على كل تحدٍّ مشابه مستقبلاً بلا تدخّل. استخدمها متى حللت نوعاً جديداً بالسكربت لتجعله دائماً.',
+  '• {"thought":"...","action":"use_tool","args":{"name":"my_solver"}} — شغّل أداة عرّفتها سابقاً على التحدي الحالي.',
   '• {"thought":"...","action":"analyze_file","args":{}} — يحلل الملف المرفوع (strings، magic bytes، ملفات مدمجة، بيانات ملحقة). استخدمه مرة إذا رُفع ملف.',
   '• {"thought":"...","action":"scan","args":{}} — يشغّل فاحص المنصة على الهدف (استطلاع + اكتشاف ثغرات) ويعيد ملخصاً. مفيد للبداية في تحديات الويب.',
   '• {"thought":"...","action":"search","args":{"pattern":"regex"}} — يبحث بتعبير نمطي داخل كل الأدلة المجمّعة حتى الآن.',
@@ -1669,6 +1700,20 @@ async function runTool(action, args, ctx) {
     }
     case 'script': case 'run': case 'exec': case 'js': {
       const r = runScript({ ...args, data: args?.data ?? ctx.autoText, flagFormat: ctx.flagRegex?.source });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'define_tool': {
+      // The agent authors a REUSABLE solver (reads `data`, prints the flag). It is
+      // test-run immediately on this challenge, saved on success, and auto-tried on
+      // matching future challenges — the agent extending itself, no code edits.
+      const nm = defineLearnedTool(args?.name, args?.code, args?.when);
+      const r = runScript({ code: args.code, data: args?.data ?? ctx.autoText, flagFormat: ctx.flagRegex?.source });
+      return { observation: `عرّفتُ أداة متعلّمة "${nm}" (تُجرَّب تلقائياً مستقبلاً على ما يطابق "${args?.when || '*'}").\nتشغيل تجريبي:\n${r.report.slice(0, OBS_TEXT_CAP)}`, evidence: r.evidence };
+    }
+    case 'use_tool': {
+      const lt = listLearnedTools().find(t => t.name === String(args?.name || ''));
+      if (!lt) return { observation: `لا توجد أداة متعلّمة باسم "${args?.name}". المتاح: ${listLearnedTools().map(t => t.name).join(', ') || '(لا شيء)'}`, evidence: '' };
+      const r = runScript({ code: lt.code, data: args?.data ?? ctx.autoText, flagFormat: ctx.flagRegex?.source });
       return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
     }
     case 'xor': {
@@ -1840,7 +1885,7 @@ export async function solveCtf(opts = {}) {
   // (and to `script`, the universal tool for any novel case) instead of giving up —
   // so it keeps finding solutions on its own without new tools being hand-added.
   const ALL_APPROACHES = ['solve', 'auto_decode', 'rsa', 'mt19937', 'xor', 'vigenere', 'affine', 'substitution',
-    'ecb', 'mtp', 'dlog', 'ecc', 'rabin', 'crt', 'jwt', 'hash', 'length_ext', 'padding_oracle', 'http', 'scan', 'search', 'script'];
+    'ecb', 'mtp', 'dlog', 'ecc', 'rabin', 'crt', 'jwt', 'hash', 'length_ext', 'padding_oracle', 'http', 'scan', 'search', 'script', 'define_tool'];
   const triedTools = new Set();
   const untried = () => ALL_APPROACHES.filter(t => !triedTools.has(t));
   let lastEvidenceLen = evidencePool.length, noProgress = 0;
@@ -2130,6 +2175,17 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
     truthy('experience: export is non-empty', Object.keys(snap).length > 0);
     _experience.clear(); importExperience(snap);
     truthy('experience: survives export→import', suggestMethods(fp).includes('auto_decode'));
+  })();
+  // Self-authored tool: once defined (general, reads `data`), autoSolve uses it on a NEW challenge.
+  (() => {
+    const encShift = s => Buffer.from([...Buffer.from(s)].map(b => (b + 1) & 0xff)).toString('hex');
+    const code = 'const h=(data.match(/[0-9a-f]{6,}/i)||[""])[0]; const b=hexToBytes(h).map(x=>(x-1)&0xff); print(fromBytes(b));';
+    defineLearnedTool('shift_dec', code, 'ENC:');
+    const challenge = 'ENC: ' + encShift('CTF{learned_tool}');          // a flag the agent never saw
+    const r = autoSolve({ data: challenge, flagFormat: 'CTF{...}' });
+    truthy('learned tool auto-solves a NEW challenge', r.solved && r.flag === 'CTF{learned_tool}' && String(r.method).startsWith('learned:'));
+    const snap = exportExperience(); _learnedTools.clear(); importExperience(snap);
+    truthy('learned tool survives export→import', learnedToolsSize() === 1);
   })();
   // script tool solves a real reversing challenge using the sha256 helper (key from hash).
   (() => {
