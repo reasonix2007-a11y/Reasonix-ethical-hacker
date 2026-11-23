@@ -266,6 +266,54 @@ function fermatFactor(n, maxIter = 400_000) {
   }
   return null;
 }
+// Sieve of primes ≤ B (used by ECM / Pollard p-1 stage bounds).
+function primesUpTo(B) {
+  const sieve = new Uint8Array(B + 1); const out = [];
+  for (let i = 2; i <= B; i++) { if (!sieve[i]) { out.push(i); for (let j = i * i; j <= B; j += i) sieve[j] = 1; } }
+  return out;
+}
+// Extended gcd that returns [gcd, inverse-if-coprime] — ECM uses the gcd as a factor.
+function invOrGcd(a, n) {
+  a = ((a % n) + n) % n; let [or, r] = [a, n], [os, s] = [1n, 0n];
+  while (r) { const q = or / r; [or, r] = [r, or - q * r]; [os, s] = [s, os - q * s]; }
+  return or === 1n ? [1n, ((os % n) + n) % n] : [or, 0n];
+}
+// Lenstra ECM: elliptic-curve factorization. Finds a factor when point arithmetic
+// mod n hits a non-invertible denominator (its gcd with n is a proper factor).
+function ecmAddOrThrow(P, Q, a, n) {
+  if (P === null) return Q;
+  if (Q === null) return P;
+  const [x1, y1] = P, [x2, y2] = Q;
+  if (x1 === x2 && (y1 + y2) % n === 0n) return null;
+  let num, den;
+  if (x1 === x2 && y1 === y2) { num = (3n * x1 * x1 + a) % n; den = (2n * y1) % n; }
+  else { num = (((y2 - y1) % n) + n) % n; den = (((x2 - x1) % n) + n) % n; }
+  const [g, inv] = invOrGcd(den, n);
+  if (g !== 1n) throw { factor: g };
+  const m = (num * inv) % n;
+  const x3 = (((m * m - x1 - x2) % n) + n) % n;
+  const y3 = (((m * (x1 - x3) - y1) % n) + n) % n;
+  return [x3, y3];
+}
+function ecmMul(k, P, a, n) {
+  let R = null, base = P;
+  while (k > 0n) { if (k & 1n) R = ecmAddOrThrow(R, base, a, n); base = ecmAddOrThrow(base, base, a, n); if (base === null) break; k >>= 1n; }
+  return R;
+}
+function ecmFactor(n, B1 = 50000, curves = 60) {
+  if (n % 2n === 0n) return 2n;
+  if (n % 3n === 0n) return 3n;
+  const primes = primesUpTo(B1);
+  let st = ((n % 2147483629n) + 12345n); const rnd = () => { st = (st * 48271n) % 2147483647n; return st; };
+  for (let i = 0; i < curves; i++) {
+    const a = rnd() % n;
+    let P = [rnd() % n, rnd() % n];
+    try {
+      for (const q of primes) { let qk = BigInt(q); while (qk * BigInt(q) <= BigInt(B1)) qk *= BigInt(q); P = ecmMul(qk, P, a, n); if (P === null) break; }
+    } catch (e) { const f = e.factor; if (f > 1n && f < n) return f; }
+  }
+  return null;
+}
 // Pollard p-1: factors n fast when some prime factor p has smooth (p-1).
 function pollardPminus1(n, B = 100000) {
   let a = 2n;
@@ -312,6 +360,8 @@ function factorize(n, budgetMs = 12_000) {
     if (!d) d = pollardPminus1(m, 50_000);
     // Pollard's rho is the general-purpose workhorse — try it next.
     if (!d) d = pollardRho(m, deadline);
+    // ECM catches medium factors that rho is slow on.
+    if (!d && Date.now() < deadline) d = ecmFactor(m, 20000, 40);
     // Last resort: a longer Fermat sweep before admitting defeat.
     if (!d) d = fermatFactor(m, 400_000);
     if (!d) throw new Error('فشل تحليل n إلى عوامله الأولية (المعامل قوي جداً لهذا الوكيل).');
@@ -2060,6 +2110,8 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
   // Rabin: c=m² mod n, recover flag among the 4 roots (n > m so no reduction loss).
   (() => { const p=1000000007n,q=1000000009n,n=p*q; const m=BigInt('0x'+Buffer.from('CTF{rb}').toString('hex')); const c=m*m%n;
     truthy('rabin recovers flag', rabinSolve({ n:n.toString(), c:c.toString(), p:p.toString(), q:q.toString(), flagFormat:'CTF{...}' }).evidence.includes('CTF{rb}')); })();
+  // ECM factorization: finds a nontrivial factor of a semiprime.
+  (() => { const d = ecmFactor(1000003n * 1000033n, 5000, 40); truthy('ecm factors semiprime', d !== null && (1000003n * 1000033n) % d === 0n && d > 1n && d < 1000003n * 1000033n); })();
   // Pollard p-1 factoring (smooth p-1): p=1000003 (p-1=2·3·166667), q=1000033.
   (() => { const r=rsaSolve({ n:(1000003n*1000033n).toString(), e:'65537', c:'2' }); truthy('rsa via pollard p-1 path factors', /عوامل n/.test(r.report)); })();
   // Substitution: best-effort statistical break recovers most of a long English text.
