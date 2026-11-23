@@ -267,8 +267,13 @@ function factorize(n, budgetMs = 12_000) {
     if (isProbablePrime(m)) { factors.push(m); continue; }
     let d = null;
     for (const p of SMALL_PRIMES) { if (m % p === 0n) { d = p; break; } }
-    if (!d) d = fermatFactor(m);
+    // Fermat only pays off for primes that are CLOSE (a few quick iterations); give it
+    // a tiny budget so it stays instant on that case and never stalls the general one.
+    if (!d) d = fermatFactor(m, 2_000);
+    // Pollard's rho is the general-purpose workhorse — try it next.
     if (!d) d = pollardRho(m, deadline);
+    // Last resort: a longer Fermat sweep before admitting defeat.
+    if (!d) d = fermatFactor(m, 400_000);
     if (!d) throw new Error('فشل تحليل n إلى عوامله الأولية (المعامل قوي جداً لهذا الوكيل).');
     stack.push(d, m / d);
   }
@@ -597,8 +602,8 @@ export function xorRepeating({ data, dataHex, flagFormat, keySize } = {}) {
   const buf = toBuf(data, dataHex);
   if (buf.length < 4) throw new Error('بيانات قصيرة جداً.');
   // Crib-drag: slide the flag-format prefix (e.g. "CTF{") to recover a key fragment.
-  const cribMatch = String(flagFormat || '').match(/^[A-Za-z0-9_]+\{?/);
-  const crib = cribMatch ? cribMatch[0].replace(/\{$/, '{') : 'flag{';
+  const cribMatch = String(flagFormat || '').match(/^([A-Za-z0-9_]+)\\?\{/);
+  const crib = cribMatch ? cribMatch[1] + '{' : 'flag{';
   // Candidate key sizes.
   const sizes = keySize ? [parseInt(keySize, 10)] : [];
   if (!sizes.length) {
@@ -633,22 +638,24 @@ export function xorRepeating({ data, dataHex, flagFormat, keySize } = {}) {
     const hit = findFlag(s, re);
     if (hit) return { report: `✔ مفتاح متكرّر طوله ${ks}: "${key.toString('latin1')}"\n${s.slice(0, 300)}`, evidence: `${hit}\n${s}` };
   }
-  // Crib-drag fallback: slide the known flag prefix; recover a key fragment at each
-  // offset, detect its repeating period, then decrypt aligned to that offset.
-  for (let off = 0; off + crib.length <= buf.length; off++) {
-    const frag = Buffer.alloc(crib.length);
-    for (let i = 0; i < crib.length; i++) frag[i] = buf[off + i] ^ crib.charCodeAt(i);
-    if (![...frag].every(b => b >= 0x20 && b <= 0x7e)) continue;
-    for (let p = 1; p <= crib.length; p++) {
+  // Crib-drag (SAFE): slide the known flag prefix; only trust a key length the crib
+  // can VALIDATE — i.e. where the crib spans the period so repeated key positions
+  // must agree. We never "force" the prefix on a longer key (that would fabricate a
+  // flag), so a reported result is always a genuine decryption, never a guess.
+  const cribBytes = [...crib].map(c => c.charCodeAt(0));
+  for (let off = 0; off + cribBytes.length <= buf.length; off++) {
+    const frag = cribBytes.map((cb, i) => buf[off + i] ^ cb);
+    if (!frag.every(b => b >= 0x20 && b <= 0x7e)) continue;
+    for (let p = 1; p < cribBytes.length; p++) {          // p < cribLen ⇒ crib validates it
       let consistent = true;
-      for (let i = p; i < crib.length; i++) if (frag[i] !== frag[i - p]) { consistent = false; break; }
+      for (let i = p; i < frag.length; i++) if (frag[i] !== frag[i - p]) { consistent = false; break; }
       if (!consistent) continue;
-      const key = frag.subarray(0, p);
+      const key = frag.slice(0, p);
       const out = Buffer.alloc(buf.length);
       for (let i = 0; i < buf.length; i++) out[i] = buf[i] ^ key[(((i - off) % p) + p) % p];
       const s = out.toString('latin1');
       const hit = findFlag(s, re);
-      if (hit) return { report: `✔ crib-drag بطول ${p}: "${key.toString('latin1')}"\n${s.slice(0, 300)}`, evidence: `${hit}\n${s}` };
+      if (hit) return { report: `✔ crib-drag بطول ${p}: "${Buffer.from(key).toString('latin1')}"\n${s.slice(0, 300)}`, evidence: `${hit}\n${s}` };
     }
   }
   return { report: 'تعذّر كسر XOR المتكرّر آلياً. جرّب تحديد keySize يدوياً أو known-plaintext.', evidence: '' };
@@ -832,8 +839,8 @@ export function manyTimePad({ ciphertexts, flagFormat } = {}) {
   const re = buildFlagRegex(flagFormat);
   // Crib-drag the flag wrapper to lock the keystream exactly where the flag sits
   // (statistical recovery can miss rare chars like '{' '}' — the crib fixes them).
-  const cribMatch = String(flagFormat || '').match(/^[A-Za-z0-9_]+\{/);
-  const crib = cribMatch ? cribMatch[0] : 'flag{';
+  const cribMatch = String(flagFormat || '').match(/^([A-Za-z0-9_]+)\\?\{/);
+  const crib = cribMatch ? cribMatch[1] + '{' : 'flag{';
   for (const ct of list) {
     for (let off = 0; off + crib.length <= ct.length; off++) {
       const saved = []; for (let i = 0; i < crib.length; i++) { saved.push(key[off + i]); key[off + i] = ct[off + i] ^ crib.charCodeAt(i); }
@@ -901,17 +908,22 @@ export function jwtTool({ token, secrets } = {}) {
 /* Hash cracking (crypto): identify + dictionary for md5/sha1/sha256.  */
 /* ------------------------------------------------------------------ */
 
-const COMMON_WORDS = ['password','123456','admin','letmein','qwerty','root','toor','flag','secret','welcome','monkey','dragon','test','hello','abc123','iloveyou','000000','password1','1234','pass','ctf'];
+const COMMON_WORDS = ['password','123456','admin','letmein','qwerty','root','toor','flag','secret','welcome','monkey','dragon','test','hello','abc123','iloveyou','000000','password1','1234','pass','ctf','shadow','master','ninja','hunter','sunshine','trustno1','superman','football','baseball','princess','login','starwars','whatever','freedom','batman','passw0rd','zxcvbn'];
 export function hashCrack({ hash, wordlist, flagFormat } = {}) {
   const h = String(hash || '').trim().toLowerCase().replace(/^0x/, '');
   const algByLen = { 32: 'md5', 40: 'sha1', 64: 'sha256', 128: 'sha512' };
   const alg = algByLen[h.length];
   if (!alg) throw new Error(`طول الهاش (${h.length}) لا يطابق md5/sha1/sha256/sha512.`);
   const words = [...(Array.isArray(wordlist) ? wordlist.map(String) : String(wordlist || '').split(/[\s,\n]+/).filter(Boolean)), ...COMMON_WORDS];
+  const re = buildFlagRegex(flagFormat);
+  // A flag is often PREFIX{cracked_word}; offer that wrapping when a prefix format is set.
+  // Accept both "CTF{" and a regex source "CTF\{" (autoSolve passes the regex source).
+  const wrapMatch = String(flagFormat || '').match(/^([A-Za-z0-9_]+)\\?\{/);
   for (const w of [...new Set(words)]) {
     if (createHash(alg).update(w).digest('hex') === h) {
-      const re = buildFlagRegex(flagFormat); const hit = findFlag(w, re);
-      return { report: `✔ ${alg}("${w}") = الهاش. النص الأصلي: ${w}${hit ? `\n🏁 ${hit}` : ''}`, evidence: `${hit || ''}\n${w}` };
+      const wrapped = wrapMatch ? `${wrapMatch[1]}{${w}}` : null;
+      const hit = findFlag(w, re) || (wrapped && findFlag(wrapped, re)) || null;
+      return { report: `✔ ${alg}("${w}") = الهاش. النص الأصلي: ${w}${hit ? `\n🏁 ${hit}` : ''}`, evidence: `${hit || ''}\n${w}${wrapped ? `\n${wrapped}` : ''}` };
     }
   }
   return { report: `لم يُكسر ${alg} بالقائمة (${words.length} كلمة). زوّدني بقائمة كلمات أكبر (wordlist).`, evidence: '' };
@@ -1397,14 +1409,17 @@ export async function solveCtf(opts = {}) {
       emit({ type: 'exhausted', message: `انتهت المهلة الزمنية (${Math.round((opts.maxMs || CTF_UNLIMITED_MS) / 60000)} دقيقة) دون flag مؤكد.` });
       return { solved: false, flag: null, steps, reason: 'deadline' };
     }
-    let reply = await opts.callModel(messages);
-    // Rate-limit resilience: a trial/free key (e.g. Cohere 20 req/min) returns a
-    // 429. Back off and retry a few times instead of killing the whole job.
-    for (let attempt = 0; (!reply || !reply.ok) && /rate|limit|429|too many|trial/i.test(String(reply?.error || '')) && attempt < 4; attempt++) {
+    const safeCall = async () => { try { return await opts.callModel(messages); } catch (err) { return { ok: false, error: String(err?.message || err) }; } };
+    let reply = await safeCall();
+    // Transient-error resilience: a trial/free key (Cohere 20 req/min) returns 429,
+    // and a slow provider can time out / drop the socket. Back off and retry a few
+    // times instead of killing the whole job.
+    const transient = e => /rate|limit|429|too many|trial|timeout|abort|aborted|fetch failed|network|ECONNRESET|ETIMEDOUT|EAI_AGAIN|503|502/i.test(String(e || ''));
+    for (let attempt = 0; (!reply || !reply.ok) && transient(reply?.error) && attempt < 4; attempt++) {
       const wait = [6000, 12000, 20000, 30000][attempt];
-      emit({ type: 'thought', message: `تجاوز حد المزود — انتظار ${Math.round(wait / 1000)} ثانية ثم إعادة المحاولة…` });
+      emit({ type: 'thought', message: `تعذّر المزود مؤقتاً (${String(reply?.error || '').slice(0, 60)}) — انتظار ${Math.round(wait / 1000)}ث ثم إعادة المحاولة…` });
       await sleep(wait);
-      reply = await opts.callModel(messages);
+      reply = await safeCall();
     }
     if (!reply || !reply.ok) {
       emit({ type: 'error', message: `تعذّر رد المزود: ${reply?.error || 'غير معروف'}` });
