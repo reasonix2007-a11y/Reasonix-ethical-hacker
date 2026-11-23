@@ -1385,12 +1385,27 @@ export function suggestMethods(fp) {
   const e = _experience.get(fp); if (!e) return [];
   return Object.entries(e.methods).sort((a, b) => b[1] - a[1]).map(x => x[0]);
 }
-export function exportExperience() { return Object.fromEntries([..._experience.entries()]); }
+// Solution cache: exact challenge → the winning approach (incl. the model's script),
+// so a once-solved challenge replays DETERMINISTICALLY on retry (fixes "solved once,
+// failed on re-run" caused by LLM non-determinism / rate limits). Replay still
+// recomputes + verifies the flag — never a blind stored value.
+const _solutions = new Map();           // key -> { flag, method, code }
+export function solutionKey(data, flagFormat) {
+  return createHash('sha256').update(`${flagFormat || ''}\u0000${String(data || '')}`).digest('hex').slice(0, 32);
+}
+export function recordSolution(key, sol) { if (key && sol && sol.flag) _solutions.set(key, { flag: sol.flag, method: sol.method || '', code: sol.code || '' }); }
+export function recallSolution(key) { return key ? _solutions.get(key) || null : null; }
+export function exportExperience() {
+  return { v: 2, experience: Object.fromEntries([..._experience.entries()]), solutions: Object.fromEntries([..._solutions.entries()]) };
+}
 export function importExperience(obj) {
   if (!obj || typeof obj !== 'object') return;
-  for (const [k, v] of Object.entries(obj)) if (v && v.methods && typeof v.methods === 'object') _experience.set(k, { methods: { ...v.methods } });
+  const exp = obj.v === 2 && obj.experience ? obj.experience : obj;   // backward-compatible with the old flat format
+  for (const [k, v] of Object.entries(exp)) if (v && v.methods && typeof v.methods === 'object') _experience.set(k, { methods: { ...v.methods } });
+  if (obj.solutions && typeof obj.solutions === 'object') for (const [k, v] of Object.entries(obj.solutions)) if (v && v.flag) _solutions.set(k, { flag: String(v.flag), method: String(v.method || ''), code: String(v.code || '') });
 }
 export function experienceSize() { return _experience.size; }
+export function solutionsSize() { return _solutions.size; }
 
 /* ------------------------------------------------------------------ */
 /* autoSolve — the "throw everything at it" engine.                    */
@@ -1782,6 +1797,20 @@ export async function solveCtf(opts = {}) {
   };
   const steps = [];
   const emit = step => { steps.push(step); if (typeof opts.onStep === 'function') { try { opts.onStep(step); } catch { /* ignore */ } } };
+  const solKey = solutionKey(autoText, opts.flagFormat);
+  let lastScriptCode = '';                 // last script the model ran (for the solution cache)
+  const rememberAndReturn = (flag, reason, code) => { recordSolution(solKey, { flag, method: reason, code: code || '' }); return { solved: true, flag, steps, reason }; };
+
+  // Step -1: if this EXACT challenge was solved before via a script, replay that code
+  // deterministically (then verify) — kills the "solved once, failed on retry" flakiness.
+  const cached = recallSolution(solKey);
+  if (cached && cached.code) {
+    try {
+      const r = runScript({ code: cached.code, data: autoText, flagFormat: opts.flagFormat });
+      const hit = findFlag(r.evidence || '', flagRegex);
+      if (hit) { addEvidence(r.evidence); emit({ type: 'flag', thought: 'إعادة تشغيل حلٍّ محفوظ (حتمي)', message: hit }); return { solved: true, flag: hit, steps, reason: 'cached-replay' }; }
+    } catch { /* fall through to a fresh solve */ }
+  }
 
   // Step 0: throw the whole deterministic arsenal at the full input before spending
   // any model turns. Solves most crypto/encoding/forensics challenges outright, and
@@ -1793,7 +1822,7 @@ export async function solveCtf(opts = {}) {
       emit({ type: 'action', action: 'solve', thought: 'فحص تلقائي شامل للمدخل', observation: String(auto.report).slice(0, OBS_TEXT_CAP) });
       if (auto.solved && auto.flag && findFlag(auto.flag, flagRegex)) {
         emit({ type: 'flag', thought: `حُلّ تلقائياً عبر ${auto.method}`, message: auto.flag });
-        return { solved: true, flag: auto.flag, steps, reason: 'auto-solved' };
+        return rememberAndReturn(auto.flag, 'auto-solved');
       }
     } catch (err) {
       emit({ type: 'thought', message: `autoSolve تعذّر: ${String(err?.message || err).slice(0, 120)}` });
@@ -1856,7 +1885,7 @@ export async function solveCtf(opts = {}) {
       const inEvidence = claimed && evidencePool.includes(claimed);
       if (matchesFormat && inEvidence) {
         emit({ type: 'flag', thought, message: claimed });
-        return { solved: true, flag: claimed, steps, reason: 'verified' };
+        return rememberAndReturn(claimed, 'verified', lastScriptCode);
       }
       // Honesty gate: reject an unverified flag and push the agent to keep working.
       const why = !claimed ? 'لم تُرسل أي قيمة.'
@@ -1884,6 +1913,7 @@ export async function solveCtf(opts = {}) {
 
     // Execute a real tool.
     triedTools.add(name);
+    if (args && typeof args.code === 'string' && args.code.trim()) lastScriptCode = args.code;  // remember model's script for the cache
     let result;
     try { result = await runTool(name, args, ctx); }
     catch (err) { result = { observation: `خطأ في الأداة (${name}): ${String(err?.message || err).slice(0, 300)}`, evidence: '' }; }
@@ -1895,7 +1925,7 @@ export async function solveCtf(opts = {}) {
     const auto = findFlag(result.evidence || '', flagRegex) || findFlag(result.observation || '', flagRegex);
     if (auto && evidencePool.includes(auto)) {
       emit({ type: 'flag', thought: 'عُثر على flag داخل نتيجة الأداة', message: auto });
-      return { solved: true, flag: auto, steps, reason: 'auto-detected' };
+      return rememberAndReturn(auto, 'auto-detected', lastScriptCode);
     }
 
     // Stagnation guards (mainly for unlimited mode): stop if the model keeps repeating
@@ -2201,6 +2231,18 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
       const oracle = async hex => { const d = Buffer.from(hex, 'hex'); const ivb = d.subarray(0, 16), ctb = d.subarray(16); try { const dec = createDecipheriv('aes-128-cbc', key, ivb); dec.setAutoPadding(true); dec.update(ctb); dec.final(); return true; } catch { return false; } };
       const r = await paddingOracleDecrypt({ ciphertextHex: full.toString('hex'), blockSize: 16, oracle });
       truthy('padding oracle recovers plaintext', r.plaintext.toString('latin1') === 'CTF{padding_oracle_pwned}');
+    }
+
+    // Solution cache: a script-solved challenge replays deterministically on retry.
+    {
+      const notes = 'secret value X=5 — compute the flag', fmt = 'CTF{...}';
+      const code = 'print("CTF{cached_"+((data.match(/\\d+/)||["0"])[0])+"}")';
+      const scripted = [`{"action":"script","args":{"code":${JSON.stringify(code)}}}`];
+      const run1 = await solveCtf({ flagFormat: fmt, notes, callModel: async () => ({ ok: true, text: scripted[0] }) });
+      truthy('cache: first run solves via script', run1.solved && run1.flag === 'CTF{cached_5}');
+      // Second run — model only surrenders, but the cached script must replay and solve.
+      const run2 = await solveCtf({ flagFormat: fmt, notes, callModel: async () => ({ ok: true, text: '{"action":"give_up","args":{"reason":"n/a"}}' }) });
+      truthy('cache: retry replays deterministically', run2.solved && run2.flag === 'CTF{cached_5}' && run2.reason === 'cached-replay');
     }
 
     console.log(`\n${fail === 0 ? '✅ ALL PASS' : '❌ FAILURES'} — ${pass} passed, ${fail} failed`);
