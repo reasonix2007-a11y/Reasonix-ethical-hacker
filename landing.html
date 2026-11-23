@@ -113,6 +113,12 @@
   .finding .ftxt{font-size:13.5px;color:var(--text);font-weight:600}
   .finding .fsub{font-size:11.5px;color:var(--faint)}
 
+  /* ---------- CTF solve counter ---------- */
+  .ctf-counter{margin:30px auto 0;display:inline-flex;flex-direction:column;align-items:center;gap:4px;
+    background:var(--surface);border:1px solid var(--border);border-radius:18px;padding:18px 34px}
+  .ctf-counter-num{font-size:clamp(34px,5vw,56px);font-weight:900;letter-spacing:-.02em;line-height:1;
+    background:linear-gradient(90deg,#22d3ee,#a855f7);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;font-variant-numeric:tabular-nums}
+  .ctf-counter-label{font-size:13.5px;color:var(--muted);font-weight:700}
   /* ---------- logos / stats strip ---------- */
   .strip{display:flex;flex-wrap:wrap;justify-content:center;gap:14px;margin-top:46px}
   .chip{display:inline-flex;align-items:center;gap:8px;font-size:13.5px;color:var(--muted);font-weight:600;
@@ -250,6 +256,11 @@
       <a class="btn btn-ghost" href="#how">شاهد كيف يعمل</a>
     </div>
     <p class="hero-note reveal">فحص سريع بـ Nmap و SQLmap دون تسجيل دخول · تقارير مشفّرة · للاستخدام المصرّح به</p>
+
+    <div class="ctf-counter reveal" id="ctfCounter" role="status" aria-live="polite">
+      <span class="ctf-counter-num" id="ctfCounterNum">0</span>
+      <span class="ctf-counter-label">تحدي CTF حلّها وكيل Reasonix</span>
+    </div>
 
     <!-- product mock -->
     <div class="mock-stage reveal">
@@ -458,6 +469,26 @@
   document.getElementById('menuBtn')?.addEventListener('click', () => {
     document.getElementById('features').scrollIntoView({ behavior:'smooth' });
   });
+
+  // CTF solve counter: fetch the real cumulative count and count up to it.
+  (function(){
+    const el = document.getElementById('ctfCounterNum');
+    if (!el) return;
+    const fmt = n => n.toLocaleString('en-US');
+    const animateTo = (target) => {
+      const start = performance.now(), dur = 1200, from = parseInt(el.textContent.replace(/[^0-9]/g, ''), 10) || 0;
+      if (target === from) return;
+      const step = (t) => { const p = Math.min(1, (t - start) / dur); const eased = 1 - Math.pow(1 - p, 3);
+        el.textContent = fmt(Math.floor(from + (target - from) * eased)); if (p < 1) requestAnimationFrame(step); };
+      requestAnimationFrame(step);
+    };
+    const load = () => fetch('/api/ctf/stats', { headers:{ 'Accept':'application/json' } })
+      .then(r => r.ok ? r.json() : null)
+      .then(d => { if (d && Number.isFinite(d.solved)) animateTo(d.solved); })
+      .catch(() => {});
+    load();
+    setInterval(load, 30000);   // refresh periodically so the page stays live
+  })();
 </script>
 </body>
 </html>

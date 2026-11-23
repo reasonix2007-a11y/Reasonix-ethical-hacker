@@ -75,6 +75,23 @@ function saveCtfMemorySoon() {
     catch (error) { console.warn('CTF memory save failed:', error.message); }
   }, 3000);
 }
+// Public, cumulative "challenges solved" counter — shown on the landing page.
+const CTF_STATS_FILE = path.join(DATA_DIR, 'ctf-stats.json');
+let ctfSolvedTotal = 0;
+let ctfStatsSaveTimer = null;
+async function loadCtfStats() {
+  try { const s = JSON.parse(await readFile(CTF_STATS_FILE, 'utf8')); if (Number.isFinite(s?.solved)) ctfSolvedTotal = Math.max(0, Math.floor(s.solved)); }
+  catch (error) { if (error.code !== 'ENOENT') console.warn('CTF stats load skipped:', error.message); }
+}
+function bumpCtfSolved() {
+  ctfSolvedTotal++;
+  if (ctfStatsSaveTimer) return;
+  ctfStatsSaveTimer = setTimeout(async () => {
+    ctfStatsSaveTimer = null;
+    try { await mkdir(DATA_DIR, { recursive: true }); await writeFile(CTF_STATS_FILE, JSON.stringify({ solved: ctfSolvedTotal }), { mode: 0o600 }); }
+    catch (error) { console.warn('CTF stats save failed:', error.message); }
+  }, 2000);
+}
 const sessions = new Map();
 const ctfJobs = new Map();            // jobId -> { email, status, steps, solved, flag, reason, startedAt, finishedAt }
 const CTF_JOB_TTL_MS = 30 * 60_000;
@@ -435,6 +452,7 @@ async function authRoute(req, res, pathname) {
         });
         job.solved = result.solved; job.flag = result.flag; job.reason = result.reason;
         job.status = result.solved ? 'solved' : 'done';
+        if (result.solved) bumpCtfSolved();
       } catch (error) {
         job.status = 'error';
         job.reason = String(error?.message || error).slice(0, 300);
@@ -674,6 +692,10 @@ const server = http.createServer(async (req, res) => {
     const pathname = parsedUrl.pathname;
     if (req.method !== 'GET' && req.method !== 'HEAD' && pathname.startsWith('/api/') && !hasSameOrigin(req))
       return sendJson(res, 403, { code: 'cross-origin-request', error: 'تم رفض الطلب لأنه لم يصدر من نفس موقع التطبيق.' });
+    // Public, non-sensitive counter for the landing page (no auth).
+    if (pathname === '/api/ctf/stats' && (req.method === 'GET' || req.method === 'HEAD')) {
+      return sendJson(res, 200, { solved: ctfSolvedTotal });
+    }
     if (pathname.startsWith('/api/scanner/')) {
       await proxyScanner(req, res, pathname.slice('/api/scanner'.length), parsedUrl.search);
       return;
@@ -721,6 +743,7 @@ server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
 await initializeEncryptedUserStore();
 await loadCtfMemory();
+await loadCtfStats();
 if (experienceSize()) console.log(`CTF experience memory: ${experienceSize()} fingerprint(s) loaded.`);
 server.listen(PORT, process.env.HOST || (IS_PRODUCTION ? '0.0.0.0' : '127.0.0.1'), () => {
   console.log(`http://127.0.0.1:${PORT}`);
