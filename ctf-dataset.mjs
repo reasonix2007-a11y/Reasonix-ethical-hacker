@@ -17,7 +17,7 @@
 
 import { createHash } from 'node:crypto';
 import { Buffer } from 'node:buffer';
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, createWriteStream } from 'node:fs';
 
 /* ---------- seeded RNG (mulberry32) so the dataset is reproducible ---------- */
 function rng(seed) {
@@ -62,19 +62,20 @@ const ENC_NAMES = Object.keys(enc);
 
 /* ---------- category generators: each returns {category, challenge, flagFormat, flag, solution} ---------- */
 const GENS = {
-  'encoding-layers'(r) {
+  'encoding-layers'(r, tier = 2) {
     const flag = randFlag(r);
-    const depth = randInt(r, 2, 4);
+    const depth = Math.min(Math.max(tier, 1), 6);            // more layers at higher tiers
     const chain = []; let cur = flag;
     for (let i = 0; i < depth; i++) { const name = pick(r, ENC_NAMES); chain.push(name); cur = enc[name](cur); }
     return { category: 'encoding-layers', challenge: cur, flagFormat: 'CTF{...}', flag,
       solution: { technique: 'auto_decode', layers: chain.slice().reverse() } };
   },
-  'rsa-factor'(r) {
-    // Short flag + modulus sized to fit it (n > m) AND small enough to factor fast.
+  'rsa-factor'(r, tier = 2) {
+    // Short flag + modulus sized to fit it (n > m); modulus GROWS with tier (harder).
     const flag = randFlag(r, 1, 3);
     const mbits = Buffer.from(flag, 'latin1').length * 8;
-    const bits = Math.max(30, Math.ceil((mbits + 12) / 2));
+    const tierBits = { 1: 26, 2: 30, 3: 34, 4: 40, 5: 46, 6: 52 }[Math.min(Math.max(tier, 1), 6)] || 30;
+    const bits = Math.max(tierBits, Math.ceil((mbits + 12) / 2));
     const p = randPrime(r, bits), q = randPrime(r, bits), n = p * q, e = 65537n;
     const m = bytesToBig(Buffer.from(flag, 'latin1'));         // m < n by construction
     const c = modpow(m, e, n);
@@ -147,18 +148,34 @@ const GENS = {
   },
 };
 const CATEGORIES = Object.keys(GENS);
+// Six difficulty tiers (1 easiest … 6 hardest). Each lists the categories that
+// appear at that tier; a category's parameters also scale UP with the tier number.
+const TIER_LABELS = { 1: 'سهل', 2: 'متوسط', 3: 'صعب', 4: 'معقّد', 5: 'شديد التعقيد', 6: 'الأصعب' };
+const TIER_POOL = {
+  1: ['encoding-layers', 'xor-single', 'hash-dict'],
+  2: ['encoding-layers', 'rsa-factor', 'hash-dict', 'xor-single'],
+  3: ['encoding-layers', 'xor-repeating', 'rsa-wiener', 'mt19937-xor'],
+  4: ['rsa-cube', 'mt19937-xor', 'xor-repeating', 'rsa-factor'],
+  5: ['rsa-wiener', 'encoding-layers', 'rsa-factor', 'mt19937-xor'],
+  6: ['reversing', 'rsa-factor', 'encoding-layers'],
+};
 
-export function generateOne(category, seed) {
-  const r = rng(seed ^ 0x9e3779b9);
-  return { id: `${category}-${seed}`, ...GENS[category](r) };
+export function generateOne(category, seed, tier = 2) {
+  const r = rng((seed ^ 0x9e3779b9) >>> 0);
+  return { id: `t${tier}-${category}-${seed}`, difficulty: tier, difficultyLabel: TIER_LABELS[tier] || String(tier), ...GENS[category](r, tier) };
 }
-export function generateDataset({ count = 1000, seed = 1, categories = CATEGORIES } = {}) {
+// Build N examples. `tier` may be a number 1..6, or 'all' to cycle every tier.
+export function generateDataset({ count = 1000, seed = 1, tier = 'all', categories = null } = {}) {
   const out = [];
-  for (let i = 0; i < count; i++) {
-    const category = categories[i % categories.length];
-    out.push(generateOne(category, (seed * 1000003 + i) >>> 0));
-  }
+  for (let i = 0; i < count; i++) out.push(generateIndexed(i, seed, tier, categories));
   return out;
+}
+// Deterministic (index→example) so huge datasets stream without state.
+export function generateIndexed(i, seed = 1, tier = 'all', categories = null) {
+  const t = tier === 'all' ? (i % 6) + 1 : Math.min(Math.max(parseInt(tier, 10) || 2, 1), 6);
+  const pool = categories || TIER_POOL[t] || CATEGORIES;
+  const category = pool[Math.floor(i / 6) % pool.length];
+  return generateOne(category, ((seed * 1000003 + i) >>> 0), t);
 }
 
 /* ---------- CLI ---------- */
@@ -183,9 +200,29 @@ if (process.argv[1] && /ctf-dataset\.mjs$/.test(process.argv[1])) {
   }
   const count = parseInt(a.count, 10) || 1000;
   const seed = parseInt(a.seed, 10) || 1;
-  const categories = a.category ? [a.category] : CATEGORIES;
-  const data = generateDataset({ count, seed, categories });
-  const jsonl = data.map(x => JSON.stringify(x)).join('\n') + '\n';
-  if (a.out) { writeFileSync(a.out, jsonl); console.log(`كُتب ${data.length} مثالاً إلى ${a.out} (${categories.length} فئة).`); }
-  else process.stdout.write(jsonl);
+  const tier = a.tier || 'all';
+  const categories = a.category ? [a.category] : null;
+  // Stream to disk so datasets of millions never sit in memory at once.
+  if (a.out) {
+    const stream = createWriteStream(a.out);
+    let i = 0;
+    const tierCounts = {};
+    const pump = () => {
+      let ok = true;
+      while (i < count && ok) {
+        const ex = generateIndexed(i, seed, tier, categories);
+        tierCounts[ex.difficulty] = (tierCounts[ex.difficulty] || 0) + 1;
+        ok = stream.write(JSON.stringify(ex) + '\n');
+        i++;
+        if (i % 1_000_000 === 0) process.stderr.write(`… ${i.toLocaleString()} / ${count.toLocaleString()}\n`);
+      }
+      if (i < count) stream.once('drain', pump);
+      else stream.end(() => console.log(`كُتب ${i.toLocaleString()} تحدياً إلى ${a.out}\nبالمستويات: ${Object.entries(tierCounts).sort().map(([t, n]) => `${t}=${n.toLocaleString()}`).join('  ')}`));
+    };
+    pump();
+  } else {
+    let s = '';
+    for (let j = 0; j < count; j++) s += JSON.stringify(generateIndexed(j, seed, tier, categories)) + '\n';
+    process.stdout.write(s);
+  }
 }

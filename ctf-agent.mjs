@@ -777,6 +777,79 @@ export function affine({ data, flagFormat } = {}) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Hash length-extension (MD5 / SHA-1 / SHA-256).                      */
+/* Reimplements each compression with a settable initial state so that,*/
+/* given H(secret‖message) and len(secret‖message), we forge           */
+/* H(secret‖message‖gluepad‖append) without knowing the secret.         */
+/* ------------------------------------------------------------------ */
+const _rotl = (x, n) => ((x << n) | (x >>> (32 - n))) >>> 0;
+const _rotr = (x, n) => ((x >>> n) | (x << (32 - n))) >>> 0;
+const K256 = new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
+function sha256Block(H, b, off) {
+  const w = new Uint32Array(64);
+  for (let i = 0; i < 16; i++) w[i] = (b[off+i*4]<<24 | b[off+i*4+1]<<16 | b[off+i*4+2]<<8 | b[off+i*4+3]) >>> 0;
+  for (let i = 16; i < 64; i++) { const s0 = _rotr(w[i-15],7)^_rotr(w[i-15],18)^(w[i-15]>>>3); const s1 = _rotr(w[i-2],17)^_rotr(w[i-2],19)^(w[i-2]>>>10); w[i] = (w[i-16]+s0+w[i-7]+s1)>>>0; }
+  let [a,b2,c,d,e,f,g,h] = H;
+  for (let i = 0; i < 64; i++) { const S1=_rotr(e,6)^_rotr(e,11)^_rotr(e,25); const ch=(e&f)^(~e&g); const t1=(h+S1+ch+K256[i]+w[i])>>>0; const S0=_rotr(a,2)^_rotr(a,13)^_rotr(a,22); const maj=(a&b2)^(a&c)^(b2&c); const t2=(S0+maj)>>>0; h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b2;b2=a;a=(t1+t2)>>>0; }
+  H[0]=(H[0]+a)>>>0;H[1]=(H[1]+b2)>>>0;H[2]=(H[2]+c)>>>0;H[3]=(H[3]+d)>>>0;H[4]=(H[4]+e)>>>0;H[5]=(H[5]+f)>>>0;H[6]=(H[6]+g)>>>0;H[7]=(H[7]+h)>>>0;
+}
+function sha1Block(H, b, off) {
+  const w = new Uint32Array(80);
+  for (let i = 0; i < 16; i++) w[i] = (b[off+i*4]<<24 | b[off+i*4+1]<<16 | b[off+i*4+2]<<8 | b[off+i*4+3]) >>> 0;
+  for (let i = 16; i < 80; i++) w[i] = _rotl(w[i-3]^w[i-8]^w[i-14]^w[i-16], 1);
+  let [a,b2,c,d,e] = H;
+  for (let i = 0; i < 80; i++) { let f, k; if (i<20){f=(b2&c)|(~b2&d);k=0x5a827999;} else if(i<40){f=b2^c^d;k=0x6ed9eba1;} else if(i<60){f=(b2&c)|(b2&d)|(c&d);k=0x8f1bbcdc;} else {f=b2^c^d;k=0xca62c1d6;} const t=(_rotl(a,5)+f+e+k+w[i])>>>0; e=d;d=c;c=_rotl(b2,30);b2=a;a=t; }
+  H[0]=(H[0]+a)>>>0;H[1]=(H[1]+b2)>>>0;H[2]=(H[2]+c)>>>0;H[3]=(H[3]+d)>>>0;H[4]=(H[4]+e)>>>0;
+}
+const MD5_S = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+const MD5_K = Array.from({length:64},(_,i)=>Math.floor(Math.abs(Math.sin(i+1))*4294967296)>>>0);
+function md5Block(H, b, off) {
+  const m = new Uint32Array(16);
+  for (let i = 0; i < 16; i++) m[i] = (b[off+i*4] | b[off+i*4+1]<<8 | b[off+i*4+2]<<16 | b[off+i*4+3]<<24) >>> 0;  // little-endian
+  let [a,b2,c,d] = H;
+  for (let i = 0; i < 64; i++) { let f, g; if(i<16){f=(b2&c)|(~b2&d);g=i;} else if(i<32){f=(d&b2)|(~d&c);g=(5*i+1)%16;} else if(i<48){f=b2^c^d;g=(3*i+5)%16;} else {f=c^(b2|~d);g=(7*i)%16;} f=(f+a+MD5_K[i]+m[g])>>>0; a=d;d=c;c=b2;b2=(b2+_rotl(f,MD5_S[i]))>>>0; }
+  H[0]=(H[0]+a)>>>0;H[1]=(H[1]+b2)>>>0;H[2]=(H[2]+c)>>>0;H[3]=(H[3]+d)>>>0;
+}
+// Build the glue padding a hash appends for a message of `msgLen` bytes.
+function mdPadding(msgLen, littleEndianLen) {
+  const bitLen = BigInt(msgLen) * 8n;
+  const padLen = ((56 - (msgLen + 1) % 64) % 64 + 64) % 64;
+  const pad = Buffer.alloc(1 + padLen + 8); pad[0] = 0x80;
+  if (littleEndianLen) pad.writeBigUInt64LE(bitLen, 1 + padLen); else pad.writeBigUInt64BE(bitLen, 1 + padLen);
+  return pad;
+}
+function stateFromDigest(hex, words, littleEndian) {
+  const H = new Uint32Array(words); const b = Buffer.from(hex, 'hex');
+  for (let i = 0; i < words; i++) H[i] = littleEndian ? b.readUInt32LE(i*4) : b.readUInt32BE(i*4);
+  return H;
+}
+function digestFromState(H, littleEndian) {
+  const out = Buffer.alloc(H.length * 4);
+  for (let i = 0; i < H.length; i++) littleEndian ? out.writeUInt32LE(H[i], i*4) : out.writeUInt32BE(H[i], i*4);
+  return out.toString('hex');
+}
+// algo: 'md5'|'sha1'|'sha256'. origHex = H(secret‖message). secretLen+message known as origLen.
+export function lengthExtend({ algo = 'sha256', origHex, origLen, append } = {}) {
+  const a = String(algo).toLowerCase();
+  const spec = { md5: { words: 4, le: true, block: md5Block }, sha1: { words: 5, le: false, block: sha1Block }, sha256: { words: 8, le: false, block: sha256Block } }[a];
+  if (!spec) throw new Error('الخوارزمية يجب أن تكون md5 أو sha1 أو sha256.');
+  const addBuf = Buffer.from(String(append ?? ''), 'latin1');
+  const total = parseInt(origLen, 10);
+  if (!(total >= 0)) throw new Error('origLen (طول secret‖message بالبايت) مطلوب.');
+  const glue = mdPadding(total, spec.le);                     // padding the original hash consumed
+  const prefixLen = total + glue.length;                      // bytes already "hashed" before append (multiple of 64)
+  // Continue from the recovered state over: append ‖ finalpadding(for prefixLen+append).
+  const H = stateFromDigest(origHex.trim(), spec.words, spec.le);
+  const finalPad = mdPadding(prefixLen + addBuf.length, spec.le);
+  const tail = Buffer.concat([addBuf, finalPad]);
+  for (let off = 0; off < tail.length; off += 64) spec.block(H, tail, off);
+  const forgedHex = digestFromState(H, spec.le);
+  return { report: `Length-extension (${a}) نجح.\nالبادئة المطلوب إرسالها (suffix = gluepad‖append) hex:\n${Buffer.concat([glue, addBuf]).toString('hex')}\nالهاش المزوّر: ${forgedHex}`,
+    evidence: `${forgedHex}\n${Buffer.concat([glue, addBuf]).toString('hex')}`,
+    forgedHex, appendedHex: Buffer.concat([glue, addBuf]).toString('hex') };
+}
+
+/* ------------------------------------------------------------------ */
 /* Substitution cipher — monoalphabetic hill-climb with bigram scoring. */
 /* ------------------------------------------------------------------ */
 
@@ -1447,6 +1520,7 @@ export const CTF_SYSTEM_PROMPT = [
   '• {"thought":"...","action":"padding_oracle","args":{"ciphertextHex":"IV+الكتل","url":"http://.../{ct}","method":"POST","body":"(قالب فيه {ct})","validWhen":"200 أو regex"}} — هجوم padding oracle على CBC: يفك النص بلا مفتاح باستخدام خدمة تكشف صحّة الـpadding. {ct} يُستبدل بالنص المزوّر.',
   '• {"thought":"...","action":"crt","args":{"remainders":[r1,r2,...],"moduli":[m1,m2,...]}} — نظرية البواقي الصينية: يحل x ≡ r_i (mod m_i).',
   '• {"thought":"...","action":"rabin","args":{"n":"...","c":"...","p":"(اختياري)","q":"(اختياري)"}} — فك تشفير Rabin (c=m² mod n): يعيد الجذور الأربعة ويختار المطابق للصيغة.',
+  '• {"thought":"...","action":"length_ext","args":{"algo":"sha256|sha1|md5","origHex":"هاش secret‖message","origLen":العدد,"append":"&admin=1"}} — هجوم تمديد الطول: يزوّر H(secret‖message‖pad‖append) بلا معرفة السر.',
   '• {"thought":"...","action":"rsa","args":{...}} — بالإضافة للأساسي، يدعم: الجذر التكعيبي (e صغير)، المعامل المشترك (e2,c2)، العامل المشترك (n2)، وHåstad (n و c كمصفوفات/قوائم).',
   '• {"thought":"...","action":"jwt","args":{"token":"xxx.yyy.zzz","secrets":"(اختياري)"}} — يفك JWT، يقترح تزوير alg=none، ويخمّن سر HS256 الضعيف.',
   '• {"thought":"...","action":"hash","args":{"hash":"md5/sha1/sha256 hex","wordlist":"(اختياري)"}} — يحدّد نوع الهاش ويكسره بقاموس.',
@@ -1573,6 +1647,10 @@ async function runTool(action, args, ctx) {
     }
     case 'rabin': {
       const r = rabinSolve({ flagFormat: ctx.flagRegex?.source, ...args });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
+    case 'length_ext': case 'hash_ext': {
+      const r = lengthExtend(args || {});
       return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
     }
     case 'padding_oracle': case 'padding': {
@@ -1875,6 +1953,15 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
   })();
   // Hash dictionary crack.
   truthy('hash md5 dict crack', hashCrack({ hash: createHash('md5').update('password').digest('hex') }).report.includes('password'));
+  // Hash length-extension — forged digest must equal the real hash of prefix‖suffix.
+  for (const algo of ['md5', 'sha1', 'sha256']) {
+    const secret = Buffer.from('s3cr3t_key_42'), message = Buffer.from('role=guest');
+    const origHex = createHash(algo).update(Buffer.concat([secret, message])).digest('hex');
+    const r = lengthExtend({ algo, origHex, origLen: secret.length + message.length, append: '&role=admin' });
+    const suffix = Buffer.from(r.appendedHex, 'hex');
+    const real = createHash(algo).update(Buffer.concat([secret, message, suffix])).digest('hex');
+    truthy(`length-extension ${algo}`, real === r.forgedHex);
+  }
   // base58 / base62 / quoted-printable / html entities.
   eq('base58 decode', decode('base58', '2NEpo7TZRRrLZSi2U'), 'Hello World!');
   const b62enc = s => { const AL = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'; let x = 0n; for (const b of Buffer.from(s)) x = x * 256n + BigInt(b); let o = ''; while (x > 0n) { o = AL[Number(x % 62n)] + o; x /= 62n; } return o || '0'; };
