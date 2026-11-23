@@ -1896,7 +1896,13 @@ export async function solveCtf(opts = {}) {
     }
 
     messages.push({ role: 'assistant', content: JSON.stringify(action).slice(0, 1500) });
-    messages.push({ role: 'user', content: `نتيجة الأداة (${name}):\n${String(result.observation).slice(0, OBS_TEXT_CAP)}\n\nأعِد خطوتك التالية ككائن JSON واحد فقط.` });
+    // Escalating anti-repeat nudge: if this exact step repeated, push the model to
+    // CHANGE approach (with its last output) instead of resending the same thing.
+    const repeats = sigCounts.get(sig);
+    const followUp = repeats >= 2
+      ? `كرّرت نفس الخطوة (${name}) ${repeats} مرّات وهي لا تُنتج الـflag. **لا تُعد نفس المدخل.** غيّر المنهج: نتيجتك السابقة كانت:\n${String(result.observation).slice(0, 1500)}\n\nإن كانت أداة script: صحّح منطق العكس أو اطبع القيم الوسطية لتفحصها. أو جرّب أداة مختلفة تماماً (auto_decode / solve / أداة الكريبتو المناسبة). أعِد خطوة JSON واحدة بمنهج جديد.`
+      : `نتيجة الأداة (${name}):\n${String(result.observation).slice(0, OBS_TEXT_CAP)}\n\nأعِد خطوتك التالية ككائن JSON واحد فقط.`;
+    messages.push({ role: 'user', content: followUp });
   }
 
   emit({ type: 'exhausted', message: unlimited ? `بلغ الحدّ الأقصى الصلب (${maxSteps} خطوة) دون flag مؤكد.` : `انتهت الخطوات (${maxSteps}) دون flag مؤكد.` });
