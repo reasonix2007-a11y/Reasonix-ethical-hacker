@@ -448,6 +448,7 @@ async function authRoute(req, res, pathname) {
           target, flagFormat, notes, file, filename, maxSteps, unlimited,
           callModel: messages => aiProviderCall(provider, apiKey, CTF_SYSTEM_PROMPT, messages),
           scan: target ? (t => internalQuickScan(session.email, identityIp, t || target)) : null,
+          fileScan: file ? (() => internalFileScan(session.email, identityIp, file, filename)) : null,
           onStep: step => { if (job.steps.length < 600) job.steps.push({ ...step, at: Date.now() }); },
         });
         job.solved = result.solved; job.flag = result.flag; job.reason = result.reason;
@@ -501,6 +502,38 @@ async function internalQuickScan(identityUser, identityIp, target) {
     return `ملخص فحص ${data.target || target}:\n${lines.join('\n') || 'لا نتائج بارزة'}\n[مخرجات الأدوات]\n${toolOut}`.slice(0, 4000);
   } catch (error) {
     return `تعذّر الفحص السريع: ${String(error?.message || error).slice(0, 200)}. استخدم أداة http يدوياً.`;
+  }
+}
+// Real file analysis for the CTF agent: uploads the challenge file to the scan
+// server's /file-scan (binwalk, volatility, string extraction, embedded-file
+// carving, …) and returns a compact summary. Never throws into the agent loop.
+async function internalFileScan(identityUser, identityIp, buffer, filename) {
+  try {
+    const boundary = '----reasonixCTF' + randomBytes(10).toString('hex');
+    const safeName = String(filename || 'upload').replace(/[\r\n"]/g, '').slice(0, 120);
+    const head = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${safeName}"\r\nContent-Type: application/octet-stream\r\n\r\n`);
+    const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+    const body = Buffer.concat([head, Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer), tail]);
+    const identityTime = String(Date.now());
+    const identityPayload = [identityTime, TENANT_ID, identityUser, identityIp].join('\n');
+    const headers = {
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+      'content-length': String(body.length),
+      'x-reasonix-user': identityUser,
+      'x-reasonix-tenant': TENANT_ID,
+      'x-reasonix-ip': identityIp,
+      'x-reasonix-issued-at': identityTime,
+      'x-reasonix-signature': createHmac('sha256', DATA_ENCRYPTION_KEY).update(identityPayload).digest('hex'),
+    };
+    const upstream = await fetch(`http://127.0.0.1:${scanPort}/file-scan`, { method: 'POST', headers, body, signal: AbortSignal.timeout(180_000) });
+    const data = await upstream.json().catch(() => null);
+    if (!upstream.ok || !data) return `تعذّر فحص الملف بالأدوات (HTTP ${upstream.status}).`;
+    const findings = Array.isArray(data.findings) ? data.findings : [];
+    const lines = findings.slice(0, 40).map(f => `- [${f.sev}] ${f.title}${f.evidence?.length ? ' | ' + f.evidence.slice(0, 2).join(' ; ') : ''}`);
+    const toolOut = Array.isArray(data.tools) ? data.tools.map(t => `${t.id || t.name}: ${String(t.output || t.status || '').slice(0, 1200)}`).join('\n') : '';
+    return `تحليل الملف بالأدوات (${safeName}):\n${lines.join('\n') || 'لا نتائج بارزة'}\n[مخرجات الأدوات]\n${toolOut}`.slice(0, 6000);
+  } catch (error) {
+    return `تعذّر فحص الملف بالأدوات: ${String(error?.message || error).slice(0, 200)}.`;
   }
 }
 function allowAuthAttempt(req) {

@@ -1728,6 +1728,7 @@ export const CTF_SYSTEM_PROMPT = [
   '• {"thought":"...","action":"define_tool","args":{"name":"my_solver","code":"...JS يقرأ التحدي من المتغير data ويطبع الفلاج...","when":"regex لنوع التحدي"}} — **عرّف أداة جديدة بنفسك** لنوع ليس له أداة مدمجة. اكتب كوداً **عاماً** يقرأ من `data` (نص التحدي كاملاً) لا قيماً مثبّتة، فتُحفظ وتُجرَّب تلقائياً على كل تحدٍّ مشابه مستقبلاً بلا تدخّل. استخدمها متى حللت نوعاً جديداً بالسكربت لتجعله دائماً.',
   '• {"thought":"...","action":"use_tool","args":{"name":"my_solver"}} — شغّل أداة عرّفتها سابقاً على التحدي الحالي.',
   '• {"thought":"...","action":"analyze_file","args":{}} — يحلل الملف المرفوع (strings، magic bytes، ملفات مدمجة، بيانات ملحقة). استخدمه مرة إذا رُفع ملف.',
+  '• {"thought":"...","action":"file_scan","args":{}} — يشغّل أدوات المنصة الحقيقية على الملف المرفوع (binwalk لاستخراج الملفات المدمجة/الـfirmware، volatility لتفريغات الذاكرة، استخراج السلاسل). استخدمه لتحديات forensics/stego/firmware.',
   '• {"thought":"...","action":"scan","args":{}} — يشغّل فاحص المنصة على الهدف (استطلاع + اكتشاف ثغرات) ويعيد ملخصاً. مفيد للبداية في تحديات الويب.',
   '• {"thought":"...","action":"search","args":{"pattern":"regex"}} — يبحث بتعبير نمطي داخل كل الأدلة المجمّعة حتى الآن.',
   '• {"thought":"...","action":"submit","args":{"flag":"الـflag"}} — أعلن الـflag النهائي. لن يُقبل إلا إذا طابق الصيغة المطلوبة وظهر فعلاً داخل الأدلة المجمّعة.',
@@ -1902,6 +1903,13 @@ async function runTool(action, args, ctx) {
       const r = analyzeFile(ctx.file, ctx.flagRegex, ctx.filename);
       return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
     }
+    case 'file_scan': {
+      // Runs the platform's real forensics tools (binwalk, volatility, string
+      // extraction, embedded-file carving) on the uploaded file.
+      if (!ctx.fileScan) return { observation: 'أدوات فحص الملفات غير متاحة في هذه البيئة.', evidence: '' };
+      const summary = await ctx.fileScan();
+      return { observation: String(summary).slice(0, OBS_TEXT_CAP), evidence: String(summary) };
+    }
     case 'scan': {
       if (!ctx.scan) return { observation: 'الفحص غير متاح في هذه البيئة.', evidence: '' };
       const summary = await ctx.scan(ctx.target);
@@ -1944,6 +1952,7 @@ export async function solveCtf(opts = {}) {
     target: opts.target || '', file, filename: opts.filename || 'upload', flagRegex, flagFormatRaw: opts.flagFormat || '',
     autoText,
     scan: typeof opts.scan === 'function' ? opts.scan : null,
+    fileScan: typeof opts.fileScan === 'function' ? opts.fileScan : null,
     evidence: () => evidencePool,
   };
   const addEvidence = chunk => {
@@ -1967,12 +1976,26 @@ export async function solveCtf(opts = {}) {
     } catch { /* fall through to a fresh solve */ }
   }
 
+  // Step 0a: if a file was uploaded, run the platform's real forensics tools
+  // (binwalk / volatility / string extraction / carving) up front — their output
+  // becomes evidence, so a flag hiding in extracted data is caught immediately.
+  let fileScanText = '';
+  if (file && ctx.fileScan) {
+    try {
+      fileScanText = String(await ctx.fileScan());
+      addEvidence(fileScanText);
+      emit({ type: 'action', action: 'file_scan', thought: 'فحص الملف بأدوات المنصة (binwalk/volatility/strings)', observation: fileScanText.slice(0, OBS_TEXT_CAP) });
+      const fhit = findFlag(fileScanText, flagRegex);
+      if (fhit) { emit({ type: 'flag', thought: 'عُثر على flag في مخرجات أدوات الملف', message: fhit }); return rememberAndReturn(fhit, 'file_scan'); }
+    } catch { /* ignore */ }
+  }
+
   // Step 0: throw the whole deterministic arsenal at the full input before spending
   // any model turns. Solves most crypto/encoding/forensics challenges outright, and
   // sidesteps the model's input-size limit entirely.
   if (autoText || file) {
     try {
-      const auto = autoSolve({ data: autoText, file, flagFormat: opts.flagFormat });
+      const auto = autoSolve({ data: (autoText + '\n' + fileScanText).trim(), file, flagFormat: opts.flagFormat });
       addEvidence(auto.evidence);
       emit({ type: 'action', action: 'solve', thought: 'فحص تلقائي شامل للمدخل', observation: String(auto.report).slice(0, OBS_TEXT_CAP) });
       if (auto.solved && auto.flag && findFlag(auto.flag, flagRegex)) {
@@ -1995,7 +2018,7 @@ export async function solveCtf(opts = {}) {
   // (and to `script`, the universal tool for any novel case) instead of giving up —
   // so it keeps finding solutions on its own without new tools being hand-added.
   const ALL_APPROACHES = ['solve', 'multipart', 'auto_decode', 'rsa', 'mt19937', 'xor', 'vigenere', 'affine', 'substitution',
-    'ecb', 'mtp', 'dlog', 'ecc', 'rabin', 'crt', 'jwt', 'hash', 'length_ext', 'padding_oracle', 'http', 'scan', 'search', 'script', 'define_tool'];
+    'ecb', 'mtp', 'dlog', 'ecc', 'rabin', 'crt', 'jwt', 'hash', 'length_ext', 'padding_oracle', 'http', 'scan', 'file_scan', 'analyze_file', 'search', 'script', 'define_tool'];
   const triedTools = new Set();
   const untried = () => ALL_APPROACHES.filter(t => !triedTools.has(t));
   let lastEvidenceLen = evidencePool.length, noProgress = 0;
