@@ -42,6 +42,15 @@ export function buildFlagRegex(format) {
   if (/[\\(\[]|\.\*|\.\+|\[\^/.test(raw) && raw.length <= 300) {
     try { return new RegExp(raw); } catch { /* fall through to template handling */ }
   }
+  // A full wrapper like "CTF{A_B_C}", "CTF{...}", "flag{xxx}" — whatever is inside the
+  // braces is a PLACEHOLDER, not literal text. Match the prefix + any flag body. (This
+  // is the common case; without it "A_B_C" was required literally and real flags were
+  // rejected even when correctly recovered.)
+  const wrap = raw.match(/^([A-Za-z0-9_][A-Za-z0-9_-]{0,30})\{.+\}$/);
+  if (wrap) {
+    const prefix = wrap[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`${prefix}\\{[^}\\r\\n]{1,256}\\}`);
+  }
   let source = raw.slice(0, 200);
   const hasBody = /\.\.\.|\{\s*\}|\*/.test(source);
   // Escape every regex metachar, then re-open the body placeholder.
@@ -2387,6 +2396,10 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
   truthy('default flag regex matches flag{..}', findFlag('here is flag{abc_123}!', r1) === 'flag{abc_123}');
   const r2 = buildFlagRegex('CTF{...}');
   eq('template CTF{...}', findFlag('x CTF{y_1} z', r2), 'CTF{y_1}');
+  // Placeholder bodies (A_B_C, xxx, …) must be treated as wildcards, not literals.
+  eq('template CTF{A_B_C}', findFlag('x CTF{ddbqw_gxfi_eyugfmi} y', buildFlagRegex('CTF{A_B_C}')), 'CTF{ddbqw_gxfi_eyugfmi}');
+  eq('template flag{xxx}', findFlag('flag{real_123}', buildFlagRegex('flag{xxx}')), 'flag{real_123}');
+  truthy('wrapper does not demand literal body', Boolean(findFlag('CTF{anything_here}', buildFlagRegex('CTF{A_B_C}'))));
   const r3 = buildFlagRegex('picoCTF{');
   eq('prefix picoCTF{', findFlag('a picoCTF{w00t} b', r3), 'picoCTF{w00t}');
 
