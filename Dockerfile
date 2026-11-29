@@ -120,7 +120,6 @@ RUN apt-get update \
                   hydra medusa ncrack patator john \
                   radare2 binwalk foremost exiftool clamav lynis \
                   tcpdump tshark ngrep \
-                  metasploit-framework exploitdb \
                   zaproxy ; do \
          echo ">>> apt install: $pkg"; \
          apt-get install -y --no-install-recommends "$pkg" || echo ">>> apt install FAILED: $pkg"; \
@@ -135,9 +134,8 @@ COPY --from=gobuild /out/ /usr/local/go-tools/
 # Only tools Kali lacks or that are better kept fresh from PyPI; Kali already
 # provides sqlmap, wapiti, theHarvester, wafw00f, wfuzz, sublist3r, recon-ng,
 # spiderfoot, dnsrecon and fierce via apt above.
-RUN for pkg in semgrep checkov sslyze arjun dirsearch holehe h8mail \
-               detect-secrets bandit kube-hunter knockpy py-altdns \
-               scoutsuite prowler njsscan droopescan dnstwist wapiti3 ; do \
+RUN for pkg in semgrep checkov sslyze arjun dirsearch \
+               detect-secrets bandit dnstwist wapiti3 ; do \
       echo ">>> pipx install: $pkg"; pipx install "$pkg" || echo ">>> pipx install FAILED: $pkg"; \
     done
 
