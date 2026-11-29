@@ -1024,10 +1024,10 @@ async function authRequest(path,body){
   let response;
   try{response=await fetch(path,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json'}:{},credentials:'same-origin',body:body?JSON.stringify(body):undefined})}
   catch{throw new Error(t('auth_network_error'))}
-  const raw=await response.text();let data={};
-  try{data=raw?JSON.parse(raw):{}}catch{}
-  if(!response.ok)throw new Error(data.error||data.message||`رفض الخادم الطلب (HTTP ${response.status}).`);
-  if(!raw||typeof data!=='object')throw new Error(`وصل رد غير مفهوم من خادم الحسابات (HTTP ${response.status}).`);
+  const data=await response.json().catch(()=>null);
+  const valid=data!==null&&typeof data==='object'&&!Array.isArray(data);
+  if(!response.ok)throw new Error((valid&&(data.error||data.message))||`رفض الخادم الطلب (HTTP ${response.status}).`);
+  if(!valid)throw new Error(`وصل رد غير مفهوم من خادم الحسابات (HTTP ${response.status}).`);
   return data;
 }
 function updateSiteQuota(used=state.scanSitesUsed,limit=state.scanSiteLimit){
@@ -3021,8 +3021,7 @@ async function scanIntegrityDigest(scan){
   return [...new Uint8Array(bytes)].map(value=>value.toString(16).padStart(2,'0')).join('');
 }
 /* بناء مستند التقرير */
-function reportHTML(digest=''){
-  const c=state.current;if(!c)return '';
+function reportHTML(digest,c){
   const en=state.lang==='en',dir=en?'ltr':'rtl';
   const generatedAt=new Date().toISOString();
   const coverage=coverageMarkup(c);
@@ -3078,27 +3077,30 @@ function reportHTML(digest=''){
 async function downloadReport(){
   if(!state.current){toast(t('toast_running'),'err');return}
   try{
+    const scan=structuredClone(state.current);
     toast(t('toast_saving'),'info');
-    const digest=await scanIntegrityDigest(state.current);
-    const blob=new Blob([reportHTML(digest)],{type:'text/html;charset=utf-8'});
+    const digest=await scanIntegrityDigest(scan);
+    const blob=new Blob([reportHTML(digest,scan)],{type:'text/html;charset=utf-8'});
     const a=document.createElement('a');a.href=URL.createObjectURL(blob);
-    a.download=`Reasonix-Report-${hostOf(state.current.target)}-${new Date().toISOString().slice(0,10)}.html`;
+    a.download=`Reasonix-Report-${hostOf(scan.target)}-${new Date().toISOString().slice(0,10)}.html`;
     a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);toast(t('toast_report_saved'),'ok');
   }catch(error){console.error('report export failed:',error);toast(state.lang==='en'?'Report export failed':'فشل تصدير التقرير','err')}
 }
 async function exportJSON(){
   if(!state.current)return;
   try{
-    const digest=await scanIntegrityDigest(state.current);
-    const exported={...state.current,exportIntegrity:{algorithm:'SHA-256',digest,generatedAt:new Date().toISOString(),scope:state.current.target,
+    const scan=structuredClone(state.current);
+    const digest=await scanIntegrityDigest(scan);
+    const exported={...scan,exportIntegrity:{algorithm:'SHA-256',digest,generatedAt:new Date().toISOString(),scope:scan.target,
       note:state.lang==='en'?'Digest only; not a digital signature.':'بصمة فقط وليست توقيعًا رقميًا.'}};
     const blob=new Blob([JSON.stringify(exported,null,2)],{type:'application/json'});
     const a=document.createElement('a');a.href=URL.createObjectURL(blob);
-    a.download=`reasonix-scan-${state.current.id}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+    a.download=`reasonix-scan-${scan.id}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
   }catch(error){console.error('JSON export failed:',error);toast(state.lang==='en'?'JSON export failed':'فشل تصدير JSON','err')}
 }
 async function sarifReport(){
-  const scan=state.current;if(!scan)return null;
+  if(!state.current)return null;
+  const scan=structuredClone(state.current);
   const digest=await scanIntegrityDigest(scan);
   const levels={critical:'error',high:'error',medium:'warning',low:'note',info:'note'};
   const rules=[...new Map(scan.findings.map(f=>[f.k,{
@@ -3149,10 +3151,11 @@ async function exportSarif(){
 async function printReport(){
   if(!state.current)return;
   try{
+    const scan=structuredClone(state.current);
     const w=window.open('','_blank');
     if(!w){toast(t('toast_popup'),'err');return}
-    const digest=await scanIntegrityDigest(state.current);
-    w.document.write(reportHTML(digest));w.document.close();
+    const digest=await scanIntegrityDigest(scan);
+    w.document.write(reportHTML(digest,scan));w.document.close();
     setTimeout(()=>{w.focus();w.print()},700);
   }catch(error){console.error('print report failed:',error);toast(state.lang==='en'?'Report generation failed':'تعذر إنشاء التقرير','err')}
 }

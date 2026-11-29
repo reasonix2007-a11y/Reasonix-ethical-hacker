@@ -1,29 +1,19 @@
-// فحص نهائي: هل كل سكربتات index.html تُجمَّع؟
+// Validate the inline JavaScript in both pages served by the app.
 import fs from 'node:fs';
 import vm from 'node:vm';
-const html = fs.readFileSync('index.html', 'utf8');
-const re = /<script(?![^>]*src)[^>]*>([\s\S]*?)<\/script>/g;
-let m, i = 0, bad = 0;
-while ((m = re.exec(html))) {
-  i++;
-  try { new vm.Script(m[1]); }
-  catch (e) {
-    bad++;
-    const base = html.slice(0, m.index).split('\n').length;
-    console.log(`script#${i} (file line ~${base}): ${e.message}`);
-    // حدد السطر
-    const lines = m[1].split('\n');
-    let lo = 1, hi = lines.length, ff = -1, msg = '';
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      try { new vm.Script(lines.slice(0, mid).join('\n')); lo = mid + 1; }
-      catch (er) { ff = mid; msg = er.message; hi = mid - 1; }
-    }
-    if (ff > 0) {
-      console.log(`  first fail at script line ${ff}: ${msg}`);
-      for (let k = Math.max(0, ff - 3); k < Math.min(lines.length, ff + 2); k++)
-        console.log(`   ${k + 1}: ${JSON.stringify(lines[k].slice(0, 140))}`);
+const scripts = /<script\b(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)<\/script>/gi;
+let checked = 0, failed = 0;
+for (const filename of ['index.html', 'landing.html']) {
+  const html = fs.readFileSync(new URL(filename, import.meta.url), 'utf8');
+  for (const match of html.matchAll(scripts)) {
+    checked++;
+    const lineOffset = html.slice(0, match.index).split('\n').length - 1;
+    try { new vm.Script(match[1], { filename, lineOffset }); }
+    catch (error) {
+      failed++;
+      console.error(error.stack);
     }
   }
 }
-console.log(`scripts: ${i}, failing: ${bad}`);
+console.log(`scripts: ${checked}, failing: ${failed}`);
+if (failed) process.exitCode = 1;

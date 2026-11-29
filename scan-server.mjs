@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process';
 import { inflateRawSync } from 'node:zlib';
 import { URL } from 'node:url';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { promisify } from 'node:util';
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import {
@@ -1342,14 +1343,14 @@ export async function analyzeUploadedArtifact(buffer, fileName) {
         const tool = { id, name, category: 'repository', installed: true, status, elapsed: Date.now() - started,
           command: displayCommand(name, args),
           output: (result.stdout || result.stderr || result.error || (status === 'ok' ? '(no output)' : `Exit code: ${result.code}`)).slice(0, 10_000) };
-        if (options.reportPath) {
+        if (options.reportPath && status === 'ok') {
           try {
             const reportStat = await fs.stat(options.reportPath);
             if (reportStat.size > 5 * 1024 * 1024) throw new Error('Report exceeded the 5 MB parsing limit.');
             tool.report = await fs.readFile(options.reportPath, 'utf8');
           }
           catch (error) {
-            if (status === 'ok') tool.status = 'error';
+            tool.status = 'error';
             tool.output = `تعذر قراءة تقرير الأداة: ${String(error.message || error).slice(0, 500)}`;
           }
         }
@@ -3135,63 +3136,65 @@ const localToolPath = bin => {
 /* WSL can hang indefinitely on some Windows machines. Probe it once with a short
    timeout and skip every WSL lookup afterwards when it is not responsive. */
 let wslAvailability = null;
+const execFileAsync = promisify(execFile);
 function wslAvailable() {
   if (process.platform !== 'win32' || process.env.REASONIX_DISABLE_WSL === 'true') return Promise.resolve(false);
   if (!fsSync.existsSync(wslExecutable())) return Promise.resolve(false);
-  wslAvailability ||= new Promise(resolve => {
-    execFile(wslExecutable(), ['--distribution', wslDistro(), '--exec', 'true'], { timeout: 15000, windowsHide: true }, error => {
-      if (error) console.warn(`WSL distribution "${wslDistro()}" is not responding; Linux-only tools will be reported as not installed. (${String(error.message).slice(0, 160)})`);
-      resolve(!error);
-    });
+  wslAvailability ||= execFileAsync(wslExecutable(), ['--distribution', wslDistro(), '--exec', 'true'],
+    { timeout: 15000, windowsHide: true }).then(() => true, error => {
+    console.warn(`WSL distribution "${wslDistro()}" is unavailable for tool discovery. (${String(error.message).slice(0, 160)})`);
+    return false;
   });
   return wslAvailability;
 }
-const wslToolPath = bin => new Promise(async resolve => {
-  if (process.platform !== 'win32' || !(await wslAvailable())) return resolve(null);
+async function toolLookupOutput(command, args, timeout) {
+  try {
+    const { stdout } = await execFileAsync(command, args, { timeout, windowsHide: true });
+    return stdout.trim();
+  } catch { return ''; }
+}
+async function wslToolPath(bin) {
+  if (process.platform !== 'win32' || !(await wslAvailable())) return null;
   const safeBin = String(bin).replace(/[^A-Za-z0-9_.+-]/gu, '');
-  if (!safeBin) return resolve(null);
-  execFile(wslExecutable(), [
+  if (!safeBin) return null;
+  const found = await toolLookupOutput(wslExecutable(), [
     '--distribution', wslDistro(), '--exec', 'bash', '-lc',
     `tool="$(command -v -- '${safeBin}' 2>/dev/null)" && test -x "$tool" && printf '%s' "$tool"`,
-  ], { timeout: 30000, windowsHide: true }, (error, stdout) => {
-    resolve(!error && stdout.trim() ? `WSL:${safeBin}` : null);
-  });
-});
-const whichTool = bin => new Promise(async resolve => {
+  ], 30000);
+  return found ? `WSL:${safeBin}` : null;
+}
+async function whichTool(bin) {
   /* أدوات git-bash/perl/bash الخاصة — مسارات ثابتة معروفة */
   const gitBash = 'C:\\Program Files\\Git\\bin\\bash.exe';
   const gitPerl = 'C:\\Program Files\\Git\\usr\\bin\\perl.exe';
   const ruby = path.join(TOOLS_DIR, 'ruby', 'bin', 'ruby.exe');
   if (bin === 'x64dbg') {
     const p = path.join(TOOLS_DIR, 'x64dbg', 'release', 'x64', 'x64dbg.exe');
-    if (fsSync.existsSync(p)) return resolve(p);
+    if (fsSync.existsSync(p)) return p;
   }
   if (['amass', 'ffuf', 'testssl.sh', 'wfuzz', 'nessusd', 'gvmd', 'gvm-cli'].includes(bin)) {
     const wslTool = await wslToolPath(bin);
-    if (wslTool) return resolve(wslTool);
+    if (wslTool) return wslTool;
   }
   if (bin === 'nessusd' && await wslAvailable()) {
-    const wslNessus = await new Promise(resolve => {
-      execFile(wslExecutable(), ['--distribution', wslDistro(), '--exec', 'bash', '-lc',
-        'test -x /opt/nessus/sbin/nessusd && printf /opt/nessus/sbin/nessusd'],
-        { timeout: 30000, windowsHide: true }, (error, stdout) => resolve(!error && stdout.trim() ? 'WSL:nessusd' : null));
-    });
-    if (wslNessus) return resolve(wslNessus);
+    const wslNessus = await toolLookupOutput(wslExecutable(), ['--distribution', wslDistro(), '--exec', 'bash', '-lc',
+      'test -x /opt/nessus/sbin/nessusd && printf /opt/nessus/sbin/nessusd'], 30000);
+    if (wslNessus) return 'WSL:nessusd';
   }
   if (bin === 'amass') {
     /* Amass v3: self-contained (no graph DB engine) — v5 fails on Windows */
     const v3 = path.join(TOOLS_DIR, 'amass', 'amass3_windows_amd64', 'amass_Windows_amd64', 'amass.exe');
-    if (fsSync.existsSync(v3)) return resolve(v3);
+    if (fsSync.existsSync(v3)) return v3;
     const p = path.join(TOOLS_DIR, 'amass', 'amass_windows_amd64', 'amass.exe');
-    if (fsSync.existsSync(p)) return resolve(p);
+    if (fsSync.existsSync(p)) return p;
   }
   if (bin === 'wireshark') {
     const p = 'C:\\Program Files\\Wireshark\\tshark.exe';
-    if (fsSync.existsSync(p)) return resolve(p);
+    if (fsSync.existsSync(p)) return p;
   }
   if (bin === 'ghidra' || bin === 'analyzeHeadless') {
     const p = path.join(TOOLS_DIR, 'mobile-binaries', 'ghidra_12.1.4_PUBLIC', 'support', 'analyzeHeadless.bat');
-    if (fsSync.existsSync(p)) return resolve(p);
+    if (fsSync.existsSync(p)) return p;
   }
   const javaRoots = [path.join(TOOLS_DIR, 'mobile-binaries', 'jdk21', 'jdk-21.0.12.1+1'), 'C:\\Program Files\\Microsoft', 'C:\\Program Files\\Eclipse Adoptium'];
   const java = javaRoots.map(root => {
@@ -3199,77 +3202,68 @@ const whichTool = bin => new Promise(async resolve => {
   }).flat().find(candidate => fsSync.existsSync(candidate));
   if (bin === 'jadx' || bin === 'apktool') {
     const jar = bin === 'jadx' ? path.join(TOOLS_DIR, 'mobile-binaries', 'jadx', 'lib', 'jadx-1.5.6-all.jar') : path.join(TOOLS_DIR, 'mobile-binaries', 'apktool.jar');
-    if (fsSync.existsSync(jar) && fsSync.existsSync(java)) return resolve('JAVA:' + java + '|' + jar);
+    if (fsSync.existsSync(jar) && fsSync.existsSync(java)) return 'JAVA:' + java + '|' + jar;
   }
   if (bin === 'r2') {
     const p = path.join(TOOLS_DIR, 'mobile-binaries', 'radare2', 'radare2-6.2.2-w64', 'bin', 'radare2.exe');
-    if (fsSync.existsSync(p)) return resolve(p);
+    if (fsSync.existsSync(p)) return p;
   }
   if (bin === 'theHarvester') {
     const p = path.join(TOOLS_DIR, 'security-tools', 'theharvester', 'bin', 'theHarvester.exe');
-    if (fsSync.existsSync(p)) return resolve(p);
+    if (fsSync.existsSync(p)) return p;
   }
   if (bin === 'wapiti') {
     const p = path.join(TOOLS_DIR, 'venvs', 'wapiti', 'Scripts', 'wapiti.exe');
-    if (fsSync.existsSync(p)) return resolve(p);
+    if (fsSync.existsSync(p)) return p;
   }
   if (bin === 'nikto') {
     const p = path.join(TOOLS_DIR, 'nikto', 'program', 'nikto.pl');
-    if (fsSync.existsSync(p) && fsSync.existsSync(gitPerl)) return resolve('PERL:' + gitPerl + '|' + p);
+    if (fsSync.existsSync(p) && fsSync.existsSync(gitPerl)) return 'PERL:' + gitPerl + '|' + p;
   }
   if (bin === 'whatweb') {
     const p = path.join(TOOLS_DIR, 'whatweb', 'whatweb');
-    if (fsSync.existsSync(p) && fsSync.existsSync(ruby)) return resolve('RUBY:' + ruby + '|' + p);
+    if (fsSync.existsSync(p) && fsSync.existsSync(ruby)) return 'RUBY:' + ruby + '|' + p;
   }
   if (bin === 'testssl.sh') {
     const p = path.join(TOOLS_DIR, 'testssl.sh', 'testssl.sh');
-    if (fsSync.existsSync(p) && fsSync.existsSync(gitBash)) return resolve('BASH:' + gitBash + '|' + p);
+    if (fsSync.existsSync(p) && fsSync.existsSync(gitBash)) return 'BASH:' + gitBash + '|' + p;
   }
   if (bin === 'retire') {
     const p = path.join(TOOLS_DIR, 'mobile-node', 'node_modules', 'retire', 'lib', 'cli.js');
-    if (fsSync.existsSync(p)) return resolve('NODE:' + p);
+    if (fsSync.existsSync(p)) return 'NODE:' + p;
   }
   if (bin === 'yarn') {
     const p = path.join(TOOLS_DIR, 'mobile-node', 'node_modules', 'yarn', 'bin', 'yarn.js');
-    if (fsSync.existsSync(p)) return resolve('NODE:' + p);
+    if (fsSync.existsSync(p)) return 'NODE:' + p;
   }
   const local = localToolPath(bin);
-  if (local) return resolve(local);
+  if (local) return local;
   if (bin === 'wafw00f') {
     const py = localToolPath('python');
     if (py && fsSync.existsSync(path.join(TOOLS_DIR, 'python', 'Lib', 'site-packages', 'wafw00f'))) {
-      return resolve('PY:' + py);
+      return 'PY:' + py;
     }
   }
   if (bin === 'nmap') {
     const p = path.join(TOOLS_DIR, 'nmap', 'nmap.exe');
-    if (fsSync.existsSync(p)) return resolve(p);
+    if (fsSync.existsSync(p)) return p;
   }
-  const findOnHost = () => execFile(process.platform === 'win32' ? 'where' : 'which', [bin], { timeout: 5000, windowsHide: true }, (e, so) => {
-    resolve(!e && so.trim() ? so.trim().split(/\r?\n/)[0] : null);
-  });
+  const findOnHost = async name => {
+    const output = await toolLookupOutput(process.platform === 'win32' ? 'where' : 'which', [name], 5000);
+    return output ? output.split(/\r?\n/, 1)[0] : null;
+  };
   /* Last resort on Windows: use the configured WSL distribution without elevating to root. */
   if (process.platform === 'win32') {
-    const wsl = wslExecutable();
-    if (!(await wslAvailable())) return findOnHost();
-    const safeBin = String(bin).replace(/[^A-Za-z0-9_.+-]/gu, '');
-    if (!safeBin) return findOnHost();
-    execFile(wsl, ['--distribution', wslDistro(), '--exec', 'bash', '-lc', `tool="$(command -v -- '${safeBin}' 2>/dev/null)" && test -x "$tool" && printf '%s' "$tool"`], { timeout: 30000, windowsHide: true }, (e, so) => {
-      if (!e && so.trim()) return resolve('WSL:' + bin);
-      try { findOnHost(); } catch { resolve(null); }
-    });
-    return;
+    return (await wslToolPath(bin)) || findOnHost(bin);
   }
   /* Linux/macOS: Debian/Kali ship some tools without the upstream ".sh" suffix
      (testssl.sh → testssl), so try the known aliases in order. */
-  const lookup = name => new Promise(done => execFile('which', [name], { timeout: 5000 }, (e, so) =>
-    done(!e && so.trim() ? so.trim().split(/\r?\n/)[0] : null)));
   for (const name of ({ 'testssl.sh': ['testssl.sh', 'testssl'] }[bin] || [bin])) {
-    const found = await lookup(name).catch(() => null);
-    if (found) return resolve(found);
+    const found = await findOnHost(name);
+    if (found) return found;
   }
-  resolve(null);
-});
+  return null;
+}
 
 function execTool(toolBin, toolArgs, opts = {}) {
   /* Execute WSL tools as the configured distro user; never elevate scan processes. */

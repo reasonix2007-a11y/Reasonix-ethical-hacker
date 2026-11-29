@@ -284,8 +284,22 @@ function hasSameOrigin(req) {
   } catch { return false; }
 }
 async function readBody(req, limit = 16_384) {
-  let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > limit) throw new Error('Request too large'); }
-  return JSON.parse(raw || '{}');
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of req) {
+    bytes += chunk.length;
+    if (bytes > limit) {
+      req.resume();
+      throw new Error('Request too large');
+    }
+    chunks.push(chunk);
+  }
+  const input = bytes ? JSON.parse(Buffer.concat(chunks, bytes).toString('utf8')) : {};
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new SyntaxError('Expected a JSON object');
+  return input;
+}
+function hasJsonContentType(req) {
+  return req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() === 'application/json';
 }
 function sessionUser(req) {
   const cookie = (req.headers.cookie || '').split(';').map(x => x.trim()).find(x => x.startsWith('reasonix_session='));
@@ -307,14 +321,14 @@ async function authRoute(req, res, pathname) {
     return user ? sendJson(res, 200, { user: { name: user.name, email: user.email, ...accountUsage(user) } }) : sendJson(res, 401, { error: 'الجلسة غير صالحة.' });
   }
   if (req.method === 'POST' && ['/api/auth/signup', '/api/auth/login', '/api/auth/logout'].includes(pathname) &&
-      !String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json'))
+      !hasJsonContentType(req))
     return sendJson(res, 415, { error: 'نوع بيانات الطلب غير مدعوم.' });
   if (req.method === 'POST' && pathname === '/api/auth/signup') {
     if (!allowAuthAttempt(req)) return sendJson(res, 429, { error: 'محاولات كثيرة. انتظر قليلًا ثم أعد المحاولة.' });
     const input = await readBody(req);
-    const name = String(input.name || '').trim().slice(0, 100);
-    const email = String(input.email || '').trim().toLowerCase();
-    const password = String(input.password || '');
+    const name = typeof input.name === 'string' ? input.name.trim().slice(0, 100) : '';
+    const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
+    const password = typeof input.password === 'string' ? input.password : '';
     if (name.length < 2 || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8 || password.length > 256)
       return sendJson(res, 400, { error: 'تحقق من الاسم والبريد وكلمة المرور (8 أحرف على الأقل).' });
     if (PAYMENT_REQUIRED) return sendJson(res, 503, { error: SUBSCRIPTION_PRICE ? 'الدفع مطلوب، لكن بوابة الدفع غير مفعّلة بعد. لم يتم إنشاء الحساب.' : 'التسجيل المدفوع غير متاح حتى يتم تحديد سعر الاشتراك وربط بوابة الدفع. لم يتم إنشاء الحساب.' });
@@ -334,10 +348,11 @@ async function authRoute(req, res, pathname) {
   if (req.method === 'POST' && pathname === '/api/auth/login') {
     if (!allowAuthAttempt(req)) return sendJson(res, 429, { error: 'محاولات كثيرة. انتظر قليلًا ثم أعد المحاولة.' });
     const input = await readBody(req);
-    const email = String(input.email || '').trim().toLowerCase();
-    const password = String(input.password || '');
+    const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
+    const password = typeof input.password === 'string' ? input.password : '';
+    if (!email || !password || password.length > 256) return sendJson(res, 401, { error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' });
     const user = (await readUsers()).find(item => item.email === email);
-    if (!user || !password || password.length > 256) return sendJson(res, 401, { error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' });
+    if (!user) return sendJson(res, 401, { error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' });
     const candidate = Buffer.from(await scrypt(password, user.salt, 64));
     const expected = Buffer.from(user.passwordHash, 'hex');
     if (expected.length !== candidate.length || !timingSafeEqual(candidate, expected)) return sendJson(res, 401, { error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' });
@@ -347,11 +362,11 @@ async function authRoute(req, res, pathname) {
   }
   if (req.method === 'POST' && pathname === '/api/auth/logout') {
     const session = sessionUser(req); if (session) sessions.delete(session.token);
-    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': 'reasonix_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' });
+    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie('', 0) });
   }
   /* ====== مفتاح AI API لكل حساب + استدعاء المساعد عبر مزود حقيقي ====== */
   if (pathname.startsWith('/api/ai/') && req.method === 'POST' &&
-      !String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json'))
+      !hasJsonContentType(req))
     return sendJson(res, 415, { error: 'نوع بيانات الطلب غير مدعوم.' });
   const session = pathname.startsWith('/api/ai/') ? sessionUser(req) : null;
   if (req.method === 'GET' && pathname === '/api/ai/key') {
@@ -546,9 +561,9 @@ function allowAuthAttempt(req) {
   authAttempts.set(ip, record);
   return record.count <= 20;
 }
-function sessionCookie(token) {
+function sessionCookie(token, maxAge = 604800) {
   const secure = IS_PRODUCTION ? '; Secure' : '';
-  return `reasonix_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800${secure}`;
+  return `reasonix_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure}`;
 }
 
 function clientIpForAudit(req) {
