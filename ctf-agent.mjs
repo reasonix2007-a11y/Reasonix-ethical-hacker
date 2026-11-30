@@ -1701,6 +1701,38 @@ export async function httpRequest({ url, method = 'GET', headers, body, baseUrl 
   return { status: res.status, headers: headerLines, body: bodyText, report, evidence: `${headerLines}\n${bodyText}` };
 }
 
+// Deterministic web recon: fetch the target plus the paths CTFs most often hide a
+// flag in (robots.txt, /flag, source comments, .git, backups, …) and search every
+// response — including HTML comments and headers — for the flag. Model-free; only
+// reports a flag it actually read from a response.
+const WEB_PATHS = ['', '/robots.txt', '/flag', '/flag.txt', '/flag.php', '/flag.html', '/sitemap.xml',
+  '/.git/config', '/.git/HEAD', '/.env', '/.htaccess', '/backup', '/backup.zip', '/admin', '/secret',
+  '/api/flag', '/index.php~', '/config.php.bak', '/.well-known/security.txt', '/humans.txt'];
+export async function webRecon({ target, flagFormat, baseUrl, paths } = {}) {
+  const re = buildFlagRegex(flagFormat);
+  const base = String(target || baseUrl || '').trim();
+  if (!base) throw new Error('يلزم هدف (URL) للاستطلاع.');
+  const list = Array.isArray(paths) && paths.length ? paths : WEB_PATHS;
+  const lines = []; let allEvidence = ''; let foundFlag = null;
+  for (const p of list) {
+    if (foundFlag) break;
+    let r;
+    try { r = await httpRequest({ url: p || base, method: 'GET', baseUrl: base }); }
+    catch (err) { lines.push(`${p || '/'} → خطأ: ${String(err?.message || err).slice(0, 60)}`); continue; }
+    lines.push(`${p || '/'} → HTTP ${r.status}`);
+    // search body + headers, and HTML comments specifically
+    const comments = [...r.body.matchAll(/<!--([\s\S]*?)-->/g)].map(c => c[1]).join('\n');
+    const hay = `${r.headers}\n${r.body}\n${comments}`;
+    allEvidence += `\n[${p || '/'}]\n${hay.slice(0, 4000)}`;
+    const hit = findFlag(hay, re);
+    if (hit) { foundFlag = hit; lines.push(`  🏁 flag في ${p || '/'}: ${hit}`); }
+  }
+  return {
+    report: `استطلاع ويب لـ ${base}:\n${lines.join('\n')}${foundFlag ? `\n🏁 ${foundFlag}` : '\n(لم يظهر flag في المسارات الشائعة — جرّب scan/http للاستغلال)'}`,
+    evidence: `${foundFlag || ''}\n${allEvidence}`.slice(0, EVIDENCE_CAP), flag: foundFlag,
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* The agent loop                                                      */
 /* ------------------------------------------------------------------ */
@@ -1714,6 +1746,7 @@ export const CTF_SYSTEM_PROMPT = [
   '• {"thought":"...","action":"multipart","args":{}} — للفلاج متعدّد المراحل (مثل CTF{A_B_C}) حيث كل جزء تحدٍّ منفصل موصوف في النص: يحل كل جزء بالتقنية المناسبة ويجمّعهم تلقائياً. (action "solve" يستدعيه تلقائياً عند اكتشاف صيغة متعددة الأجزاء.)',
   '• {"thought":"...","action":"solve","args":{}} — **ابدأ دائماً بهذه.** محرّك شامل يبصم المدخل ويجرّب كل الهجمات الحتمية المناسبة تلقائياً (RSA بكل هجماته، MT19937، فك متعدّد الطبقات، XOR، Vigenère/Affine، JWT، هاش، تحليل الملف) على البيانات الكاملة ويعيد الـflag إن وُجد. إن لم ينجح، انتقل لأداة محدّدة.',
   '• {"thought":"...","action":"http","args":{"url":"...","method":"GET","headers":{},"body":""}} — يرسل طلب HTTP حقيقي للهدف (SQLi/XSS/IDOR/LFI/auth…). استخدم عناوين نسبية أو كاملة.',
+  '• {"thought":"...","action":"web_recon","args":{}} — استطلاع ويب تلقائي: يجلب الهدف والمسارات الشائعة (robots.txt، /flag، تعليقات المصدر، .git، نسخ احتياطية) ويبحث عن الفلاج فيها. ابدأ به لتحديات الويب قبل الاستغلال اليدوي.',
   '• {"thought":"...","action":"decode","args":{"scheme":"base64|base64url|base32|hex|url|rot13|rotn|rot47|atbash|binary|decimal|morse|reverse|xor|gzip|zlib|ascii85","data":"...","key":"(لـ xor/rotn)"}} — فك ترميز/تشفير حتمي.',
   '• {"thought":"...","action":"rsa","args":{"n":"...","e":"...","c":"...","d":"(اختياري إذا كان d معروفاً)"}} — يحل RSA النصّي: يحلّل n إلى عوامله (Trial/Fermat/Pollard-rho)، يحسب d، ويفك c إلى النص الأصلي. استخدمه فوراً متى رأيت قيم n و e و c. تقبل الأرقام بصيغة عشرية أو 0x… . يجرّب تلقائياً **هجوم Wiener** (ينفع حتى مع n بحجم 1024-bit إذا كان e كبيراً/قريباً من n أي d صغير) ثم تحليل العوامل. إن كان n ضخماً وغير قابل للكسر بهذه الطرق سيُبلغك بصدق أنه تعذّر.',
   '• {"thought":"...","action":"mt19937","args":{"outputs":"قائمة الأعداد أو نص يحوي 624+ عدداً","count":16,"ciphertextHex":"(اختياري)"}} — يكسر مولّد Mersenne Twister: يستعيد الحالة من 624 مخرَجاً متتالياً ويتنبّأ بالمخرجات التالية (وإن أعطيته ciphertextHex يفك XOR به). استخدمه فوراً متى رأيت قائمة طويلة (≥624) من أعداد 32-بت.',
@@ -1924,6 +1957,12 @@ async function runTool(action, args, ctx) {
       const summary = await ctx.scan(ctx.target);
       return { observation: String(summary).slice(0, OBS_TEXT_CAP), evidence: String(summary) };
     }
+    case 'web_recon': case 'webrecon': {
+      const tgt = args?.target || ctx.target;
+      if (!tgt) return { observation: 'لا يوجد هدف (URL) للاستطلاع.', evidence: '' };
+      const r = await webRecon({ target: tgt, flagFormat: ctx.flagRegex?.source, paths: args?.paths });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
     case 'search': {
       let re; try { re = new RegExp(String(args?.pattern || '').slice(0, 300), 'gi'); }
       catch { return { observation: 'نمط regex غير صالح.', evidence: '' }; }
@@ -1999,6 +2038,17 @@ export async function solveCtf(opts = {}) {
     } catch { /* ignore */ }
   }
 
+  // Step 0b: for a web target, hunt the common flag locations (robots.txt, /flag,
+  // source comments, .git, …) up front — model-free, only reports a real response flag.
+  if (/^https?:\/\//i.test(String(opts.target || '').trim())) {
+    try {
+      const wr = await webRecon({ target: opts.target, flagFormat: opts.flagFormat });
+      addEvidence(wr.evidence);
+      emit({ type: 'action', action: 'web_recon', thought: 'استطلاع ويب للمسارات الشائعة', observation: String(wr.report).slice(0, OBS_TEXT_CAP) });
+      if (wr.flag && findFlag(wr.flag, flagRegex)) { emit({ type: 'flag', thought: 'عُثر على flag عبر استطلاع الويب', message: wr.flag }); return rememberAndReturn(wr.flag, 'web_recon'); }
+    } catch { /* ignore */ }
+  }
+
   // Step 0: throw the whole deterministic arsenal at the full input before spending
   // any model turns. Solves most crypto/encoding/forensics challenges outright, and
   // sidesteps the model's input-size limit entirely.
@@ -2027,7 +2077,7 @@ export async function solveCtf(opts = {}) {
   // (and to `script`, the universal tool for any novel case) instead of giving up —
   // so it keeps finding solutions on its own without new tools being hand-added.
   const ALL_APPROACHES = ['solve', 'multipart', 'auto_decode', 'rsa', 'mt19937', 'xor', 'vigenere', 'affine', 'substitution',
-    'ecb', 'mtp', 'dlog', 'ecc', 'rabin', 'crt', 'jwt', 'hash', 'length_ext', 'padding_oracle', 'http', 'scan', 'file_scan', 'analyze_file', 'search', 'script', 'define_tool'];
+    'ecb', 'mtp', 'dlog', 'ecc', 'rabin', 'crt', 'jwt', 'hash', 'length_ext', 'padding_oracle', 'http', 'web_recon', 'scan', 'file_scan', 'analyze_file', 'search', 'script', 'define_tool'];
   const triedTools = new Set();
   const untried = () => ALL_APPROACHES.filter(t => !triedTools.has(t));
   let lastEvidenceLen = evidencePool.length, noProgress = 0;
@@ -2453,6 +2503,17 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
       // Second run — model only surrenders, but the cached script must replay and solve.
       const run2 = await solveCtf({ flagFormat: fmt, notes, callModel: async () => ({ ok: true, text: '{"action":"give_up","args":{"reason":"n/a"}}' }) });
       truthy('cache: retry replays deterministically', run2.solved && run2.flag === 'CTF{cached_5}' && run2.reason === 'cached-replay');
+    }
+
+    // Web recon: a flag hidden in /robots.txt of a local test server is found.
+    {
+      const http = await import('node:http');
+      const srv = http.createServer((rq, rs) => { if (rq.url === '/robots.txt') { rs.writeHead(200); rs.end('User-agent: *\nDisallow: /secret\n# CTF{web_recon_works}'); } else { rs.writeHead(200); rs.end('<html><!-- nothing here --></html>'); } });
+      await new Promise(r => srv.listen(0, '127.0.0.1', r));
+      const port = srv.address().port;
+      const wr = await webRecon({ target: `http://127.0.0.1:${port}/`, flagFormat: 'CTF{...}' });
+      truthy('web_recon finds flag in robots.txt', wr.flag === 'CTF{web_recon_works}');
+      await new Promise(r => srv.close(r));
     }
 
     console.log(`\n${fail === 0 ? '✅ ALL PASS' : '❌ FAILURES'} — ${pass} passed, ${fail} failed`);
