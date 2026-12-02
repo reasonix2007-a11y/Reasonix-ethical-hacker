@@ -673,6 +673,33 @@ function printableScore(buf) {
   }
   return s;
 }
+// Fraction of bytes that are ordinary printable text. A GENUINE XOR break yields
+// readable plaintext (ratio ≈ 1); a wrong key leaves mostly garbage (low ratio).
+// We use this to REJECT coincidental flag matches in garbage — the sacred rule:
+// a wrong answer is forbidden even at the cost of a solve. A single "CTF{hO}"
+// sitting in non-printable noise must never be reported as a flag.
+function textRatio(buf) {
+  if (!buf.length) return 0;
+  let good = 0;
+  for (const b of buf) if ((b >= 0x20 && b <= 0x7e) || b === 0x09 || b === 0x0a || b === 0x0d) good++;
+  return good / buf.length;
+}
+// A flag recovered from an UNVERIFIABLE transform (XOR with an unknown key) is only
+// trustworthy when BOTH hold:
+//   1. the whole decryption is clean readable text (a wrong key leaves garbage), and
+//   2. the matched flag spans most of that decryption — i.e. it isn't a short
+//      coincidental "CTF{..}" fragment floating inside otherwise-unrelated bytes.
+// Printability-maximising column solvers can land on a WRONG-but-printable key, so
+// ratio alone is not enough; the span check kills the "CTF{fUn9}" style false hit.
+// Sacred rule: refuse to report rather than risk a wrong flag.
+const XOR_TEXT_MIN = 0.97;
+const XOR_SPAN_MIN = 0.6;
+function xorTrust(decoded, flag) {
+  const buf = Buffer.isBuffer(decoded) ? decoded : Buffer.from(String(decoded), 'latin1');
+  if (textRatio(buf) < XOR_TEXT_MIN) return false;
+  if (flag && buf.length && String(flag).length < buf.length * XOR_SPAN_MIN) return false;
+  return true;
+}
 // Single-byte XOR brute: finds the key that reveals the flag (or best printable).
 export function xorBrute({ data, dataHex, flagFormat } = {}) {
   const re = buildFlagRegex(flagFormat);
@@ -683,7 +710,7 @@ export function xorBrute({ data, dataHex, flagFormat } = {}) {
     for (let i = 0; i < buf.length; i++) out[i] = buf[i] ^ k;
     const s = out.toString('latin1');
     const hit = findFlag(s, re);
-    if (hit) hits.push({ key: k, flag: hit, text: s });
+    if (hit && xorTrust(out, hit)) hits.push({ key: k, flag: hit, text: s });
     const sc = printableScore(out);
     if (sc > best.score) best = { score: sc, key: k, text: s };
   }
@@ -749,7 +776,7 @@ export function xorRepeating({ data, dataHex, flagFormat, keySize } = {}) {
     for (let i = 0; i < buf.length; i++) out[i] = buf[i] ^ key[i % ks];
     const s = out.toString('latin1');
     const hit = findFlag(s, re);
-    if (hit) return { report: `✔ مفتاح متكرّر طوله ${ks}: "${key.toString('latin1')}"\n${s.slice(0, 300)}`, evidence: `${hit}\n${s}` };
+    if (hit && xorTrust(out, hit)) return { report: `✔ مفتاح متكرّر طوله ${ks}: "${key.toString('latin1')}"\n${s.slice(0, 300)}`, evidence: `${hit}\n${s}` };
   }
   // Crib-drag (SAFE): slide the known flag prefix; only trust a key length the crib
   // can VALIDATE — i.e. where the crib spans the period so repeated key positions
@@ -768,7 +795,7 @@ export function xorRepeating({ data, dataHex, flagFormat, keySize } = {}) {
       for (let i = 0; i < buf.length; i++) out[i] = buf[i] ^ key[(((i - off) % p) + p) % p];
       const s = out.toString('latin1');
       const hit = findFlag(s, re);
-      if (hit) return { report: `✔ crib-drag بطول ${p}: "${Buffer.from(key).toString('latin1')}"\n${s.slice(0, 300)}`, evidence: `${hit}\n${s}` };
+      if (hit && xorTrust(out, hit)) return { report: `✔ crib-drag بطول ${p}: "${Buffer.from(key).toString('latin1')}"\n${s.slice(0, 300)}`, evidence: `${hit}\n${s}` };
     }
   }
   return { report: 'تعذّر كسر XOR المتكرّر آلياً. جرّب تحديد keySize يدوياً أو known-plaintext.', evidence: '' };
@@ -1297,6 +1324,67 @@ export function hashCrack({ hash, wordlist, flagFormat } = {}) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Credential recovery — بعض أجوبة CTF اسم مستخدم/كلمة سر لا CTF{...}.  */
+/* يستخرج بيانات اعتماد تظهر حرفياً في المُدخل (أو تُفكّ منه عكسياً)،     */
+/* ويكسر أزواج user:hash بقاموس مع إثبات إعادة التجزئة. لا يلفّق أبداً:   */
+/* كل بيان إمّا موجود نصاً أو مُثبت بأنّ md5/sha(كلمة_السر)==الهاش.       */
+/* ------------------------------------------------------------------ */
+export function extractCredentials({ data = '', file = null, wordlist } = {}) {
+  const text = String(data || '');
+  let fromFile = '';
+  if (file) { try { const b = Buffer.isBuffer(file) ? file : Buffer.from(file); fromFile = extractStrings(b, 4).join('\n'); } catch { /* ignore */ } }
+  const hay = `${text}\n${fromFile}`;
+  const creds = [];
+  const seen = new Set();
+  const add = c => { const k = `${c.username || ''}\u0000${c.password ?? ''}\u0000${c.source}`; if (!seen.has(k)) { seen.add(k); creds.push(c); } };
+  const algByLen = { 32: 'md5', 40: 'sha1', 64: 'sha256', 128: 'sha512' };
+  const words = [...new Set([...(Array.isArray(wordlist) ? wordlist.map(String) : String(wordlist || '').split(/[\s,\n]+/).filter(Boolean)), ...COMMON_WORDS])];
+  const crack = hsh => { const alg = algByLen[hsh.length]; if (!alg) return null; for (const w of words) if (createHash(alg).update(w).digest('hex') === hsh) return { alg, word: w }; return null; };
+
+  // 1) HTTP Basic: Authorization: Basic base64(user:pass) — فكّ عكسي قابل للإثبات.
+  for (const m of hay.matchAll(/Authorization\s*:\s*Basic\s+([A-Za-z0-9+/=]{4,})/gi)) {
+    try { const dec = Buffer.from(m[1], 'base64').toString('utf8'); const i = dec.indexOf(':');
+      if (i > 0 && /^[\x20-\x7e]+$/.test(dec)) add({ username: dec.slice(0, i), password: dec.slice(i + 1), source: 'HTTP Basic', proof: `base64 → "${dec}"` }); } catch { /* ignore */ }
+  }
+  // 2) بيانات اعتماد داخل رابط: proto://user:pass@host
+  for (const m of hay.matchAll(/[a-z][a-z0-9+.-]{1,9}:\/\/([^\s:@/]+):([^\s@/]+)@/gi)) {
+    try { add({ username: decodeURIComponent(m[1]), password: decodeURIComponent(m[2]), source: 'رابط (URL)' }); } catch { /* ignore */ }
+  }
+  // 3) بروتوكول نصّي: USER x ... PASS y (FTP/POP/Telnet)
+  { const u = hay.match(/(?:^|\n)\s*USER\s+(\S+)/i), p = hay.match(/(?:^|\n)\s*PASS\s+(\S+)/i);
+    if (u && p) add({ username: u[1], password: p[1], source: 'بروتوكول نصّي (USER/PASS)' }); }
+  // 4) حقول موسومة: username/login + password/pass/pwd
+  { const label = names => { const m = hay.match(new RegExp(`\\b(?:${names})\\b\\s*[:=]\\s*["']?([^\\s"',;}]{1,128})`, 'i')); return m ? m[1] : null; };
+    const u = label('username|user(?:name)?|login|uid'), p = label('password|passwd|pass|pwd');
+    if (u && p) add({ username: u, password: p, source: 'حقول موسومة' });
+    else if (p) add({ password: p, source: 'حقل كلمة سر موسوم' }); }
+  // 5) كائن JSON: "username":"x", ... "password":"y"
+  for (const m of hay.matchAll(/"(?:user(?:name)?|login)"\s*:\s*"([^"]{1,128})"[\s\S]{0,120}?"(?:pass(?:word)?|pwd)"\s*:\s*"([^"]{1,128})"/gi))
+    add({ username: m[1], password: m[2], source: 'JSON' });
+  // 6) أزواج user:hash (تسريب قاعدة بيانات / shadow) — كسر بقاموس + إثبات.
+  for (const m of hay.matchAll(/(?:^|\n|[\s,;|])([A-Za-z0-9_.@-]{1,64})\s*[:|]\s*([0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{128})(?![0-9a-fA-F])/g)) {
+    const r = crack(m[2].toLowerCase());
+    if (r) add({ username: m[1], password: r.word, source: `هاش ${r.alg} مكسور`, proof: `${r.alg}("${r.word}") == ${m[2].toLowerCase()}` });
+  }
+  // 7) هاش مجرّد بلا اسم — كسر مع إثبات (فقط إن لم نجد كلمة سر بعد).
+  if (!creds.some(c => c.password)) {
+    for (const m of hay.matchAll(/\b([0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{128})\b/g)) {
+      const r = crack(m[1].toLowerCase());
+      if (r) { add({ password: r.word, source: `هاش ${r.alg} مكسور`, proof: `${r.alg}("${r.word}") == ${m[1].toLowerCase()}` }); break; }
+    }
+  }
+  const lines = creds.map(c => `${c.username != null ? `👤 ${c.username}   ` : ''}🔑 ${c.password ?? '(—)'}   — ${c.source}${c.proof ? `  [${c.proof}]` : ''}`);
+  return {
+    found: creds.length > 0,
+    credentials: creds,
+    report: creds.length
+      ? `🔐 بيانات اعتماد مُستخرَجة (كلها موجودة حرفياً أو مُثبتة بإعادة التجزئة):\n${lines.join('\n')}`
+      : 'لم أجد بيانات اعتماد قابلة للإثبات في المُدخل.',
+    evidence: creds.map(c => `${c.username != null ? c.username + ':' : ''}${c.password ?? ''}`).join('\n'),
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* File / forensics analysis                                           */
 /* ------------------------------------------------------------------ */
 
@@ -1782,6 +1870,7 @@ export const CTF_SYSTEM_PROMPT = [
   '• {"thought":"...","action":"rsa","args":{...}} — بالإضافة للأساسي، يدعم: الجذر التكعيبي (e صغير)، المعامل المشترك (e2,c2)، العامل المشترك (n2)، وHåstad (n و c كمصفوفات/قوائم).',
   '• {"thought":"...","action":"jwt","args":{"token":"xxx.yyy.zzz","secrets":"(اختياري)"}} — يفك JWT، يقترح تزوير alg=none، ويخمّن سر HS256 الضعيف.',
   '• {"thought":"...","action":"hash","args":{"hash":"md5/sha1/sha256 hex","wordlist":"(اختياري)"}} — يحدّد نوع الهاش ويكسره بقاموس.',
+  '• {"thought":"...","action":"creds","args":{"wordlist":"(اختياري)"}} — يستخرج اسم مستخدم/كلمة سر (حين يكون الجواب بيانات اعتماد لا فلاغ): Basic auth، روابط فيها user:pass، USER/PASS، حقول JSON، وأزواج user:hash يكسرها بإثبات. كل بيان موجود حرفياً أو مُثبت بإعادة التجزئة.',
   '• {"thought":"...","action":"script","args":{"code":"...JavaScript..."}} — **ينفّذ كود JavaScript تكتبه أنت** في بيئة معزولة (بدون شبكة/ملفات، مهلة 5 ثوانٍ) ويعيد مخرجاته. استخدمه لعكس أي دالة check()/encode() مخصّصة أو لأي رياضيات/تحويل بايتات خاص بالتحدي. **مهم جداً: اكتب JavaScript فقط — ليس Python.** عمليات البت: `<<`, `>>`, `& 0xff`. اطبع النتيجة بـ `print(result)` وإلا لن تظهر. متاح لك مساعدات جاهزة: `sha256(x)`, `sha1(x)`, `md5(x)`, `sha512(x)`, `hmac(algo,key,msg)` (كلها تُرجع مصفوفة بايتات)، و`bytesToHex`, `hexToBytes`, `toBytes`, `fromBytes`. مثال عكس: اقرأ TARGET وأي مفتاح (حتى لو من sha256(SEED))، اعكس العمليات بايتاً بايتاً، ثم `print(fromBytes(bytes))`.',
   '• {"thought":"...","action":"define_tool","args":{"name":"my_solver","code":"...JS يقرأ التحدي من المتغير data ويطبع الفلاج...","when":"regex لنوع التحدي"}} — **عرّف أداة جديدة بنفسك** لنوع ليس له أداة مدمجة. اكتب كوداً **عاماً** يقرأ من `data` (نص التحدي كاملاً) لا قيماً مثبّتة، فتُحفظ وتُجرَّب تلقائياً على كل تحدٍّ مشابه مستقبلاً بلا تدخّل. استخدمها متى حللت نوعاً جديداً بالسكربت لتجعله دائماً.',
   '• {"thought":"...","action":"use_tool","args":{"name":"my_solver"}} — شغّل أداة عرّفتها سابقاً على التحدي الحالي.',
@@ -1956,6 +2045,10 @@ async function runTool(action, args, ctx) {
       const r = hashCrack({ flagFormat: ctx.flagRegex?.source, ...args });
       return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
     }
+    case 'creds': case 'credentials': case 'credential': {
+      const r = extractCredentials({ data: args?.data ?? ctx.autoText ?? '', file: ctx.file, wordlist: args?.wordlist });
+      return { observation: r.report.slice(0, OBS_TEXT_CAP), evidence: r.evidence };
+    }
     case 'analyze_file': {
       if (!ctx.file) return { observation: 'لا يوجد ملف مرفوع لهذا التحدي.', evidence: '' };
       const r = analyzeFile(ctx.file, ctx.flagRegex, ctx.filename);
@@ -2093,7 +2186,7 @@ export async function solveCtf(opts = {}) {
   // (and to `script`, the universal tool for any novel case) instead of giving up —
   // so it keeps finding solutions on its own without new tools being hand-added.
   const ALL_APPROACHES = ['solve', 'multipart', 'auto_decode', 'rsa', 'mt19937', 'xor', 'vigenere', 'affine', 'substitution',
-    'ecb', 'mtp', 'dlog', 'ecc', 'rabin', 'crt', 'jwt', 'hash', 'length_ext', 'padding_oracle', 'http', 'web_recon', 'scan', 'file_scan', 'analyze_file', 'search', 'script', 'define_tool'];
+    'ecb', 'mtp', 'dlog', 'ecc', 'rabin', 'crt', 'jwt', 'hash', 'creds', 'length_ext', 'padding_oracle', 'http', 'web_recon', 'scan', 'file_scan', 'analyze_file', 'search', 'script', 'define_tool'];
   const triedTools = new Set();
   const untried = () => ALL_APPROACHES.filter(t => !triedTools.has(t));
   let lastEvidenceLen = evidencePool.length, noProgress = 0;
@@ -2402,6 +2495,25 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
     truthy('learned tool auto-solves a NEW challenge', r.solved && r.flag === 'CTF{learned_tool}' && String(r.method).startsWith('learned:'));
     const snap = exportExperience(); _learnedTools.clear(); importExperience(snap);
     truthy('learned tool survives export→import', learnedToolsSize() === 1);
+  })();
+  // Credential recovery: creds are present verbatim or proven by re-hashing.
+  (() => {
+    const basic = extractCredentials({ data: 'GET / HTTP/1.1\nAuthorization: Basic ' + Buffer.from('admin:s3cret').toString('base64') });
+    truthy('creds: HTTP Basic decodes admin:s3cret', basic.found && basic.credentials.some(c => c.username === 'admin' && c.password === 's3cret'));
+    const url = extractCredentials({ data: 'connect ftp://bob:hunter2@10.0.0.1/files' });
+    truthy('creds: URL user:pass', url.credentials.some(c => c.username === 'bob' && c.password === 'hunter2'));
+    const up = extractCredentials({ data: 'USER alice\nPASS letmein\n' });
+    truthy('creds: USER/PASS protocol', up.credentials.some(c => c.username === 'alice' && c.password === 'letmein'));
+    const json = extractCredentials({ data: '{"username":"root","password":"toor"}' });
+    truthy('creds: JSON fields', json.credentials.some(c => c.username === 'root' && c.password === 'toor'));
+    // user:md5(password) — cracked WITH proof (password "secret").
+    const h = createHash('md5').update('secret').digest('hex');
+    const cracked = extractCredentials({ data: `admin:${h}` });
+    truthy('creds: cracks user:md5 with proof', cracked.credentials.some(c => c.username === 'admin' && c.password === 'secret' && /md5/.test(c.source)));
+    // Honesty: an uncrackable random hash yields NO fabricated credential.
+    const rnd = createHash('sha256').update('x7$Zq!9w_not_in_wordlist_'+Date.now()).digest('hex');
+    const none = extractCredentials({ data: `mystery:${rnd}` });
+    truthy('creds: no fabrication on uncrackable hash', !none.credentials.some(c => c.password));
   })();
   // script tool solves a real reversing challenge using the sha256 helper (key from hash).
   (() => {

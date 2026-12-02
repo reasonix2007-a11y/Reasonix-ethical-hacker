@@ -10,6 +10,7 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes, scrypt as sc
 import { promisify } from 'node:util';
 import { AI_MODELS, AI_SYSTEM_PROMPT, VALID_AI_PROVIDERS, aiProviderCall, buildAgentMessages, maskKey } from './ai-agent.mjs';
 import { CTF_SYSTEM_PROMPT, CTF_FILE_MAX_BYTES, CTF_MAX_STEPS_DEFAULT, CTF_MAX_STEPS_CAP, solveCtf, exportExperience, importExperience, experienceSize } from './ctf-agent.mjs';
+import * as brainStore from './brain-store.mjs';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 function loadLocalEnvironment() {
   if (process.env.NODE_ENV === 'production') return;
@@ -63,15 +64,17 @@ const USERS_FILE = path.join(DATA_DIR, 'users.json');
 // challenge fingerprint and reuses it. Loaded at boot, saved (debounced) after jobs.
 const CTF_MEMORY_FILE = path.join(DATA_DIR, 'ctf-memory.json');
 let ctfMemorySaveTimer = null;
+// المخ يُحمَّل/يُحفَظ عبر brain-store: Postgres على Railway (DATABASE_URL)،
+// أو ملف JSON محلياً. فيتراكم التعلّم ويبقى عبر عمليات إعادة النشر.
 async function loadCtfMemory() {
-  try { importExperience(JSON.parse(await readFile(CTF_MEMORY_FILE, 'utf8'))); }
-  catch (error) { if (error.code !== 'ENOENT') console.warn('CTF memory load skipped:', error.message); }
+  try { const brain = await brainStore.loadBrain(); if (brain) importExperience(brain); }
+  catch (error) { console.warn('CTF memory load skipped:', error.message); }
 }
 function saveCtfMemorySoon() {
   if (ctfMemorySaveTimer) return;
   ctfMemorySaveTimer = setTimeout(async () => {
     ctfMemorySaveTimer = null;
-    try { await mkdir(DATA_DIR, { recursive: true }); await writeFile(CTF_MEMORY_FILE, JSON.stringify(exportExperience()), { mode: 0o600 }); }
+    try { await brainStore.saveBrain(exportExperience()); }
     catch (error) { console.warn('CTF memory save failed:', error.message); }
   }, 3000);
 }
@@ -677,6 +680,10 @@ async function proxyScanner(req, res, pathname, search) {
           })) : [];
           const counts = Object.fromEntries(['critical', 'high', 'medium', 'low', 'info']
             .map(severity => [severity, Math.max(0, Math.min(100, Number(payload.counts?.[severity]) || 0))]));
+          // تعلّم تراكمي: خزّن نتائج هذا الفحص (المصرَّح به — مرّ ببوابة النطاق/الموافقة
+          // في scan-server) في Postgres، فتتحسّن المنصّة وتقارن عبر الزمن. أفضل جهد.
+          brainStore.recordScanFindings(TENANT_ID_VALUE, String(payload.target || '').slice(0, 300), findings)
+            .catch(() => { /* never block a scan response */ });
           return sendJson(res, upstream.status, { ok: true, target: String(payload.target || '').slice(0, 2000), tools, findings, counts,
             disclaimer: 'فحص سريع محدود (Nmap + SQLmap). عدم ظهور نتائج لا يثبت خلو الهدف من الثغرات.' });
         }
@@ -792,7 +799,7 @@ server.headersTimeout = 66_000;
 await initializeEncryptedUserStore();
 await loadCtfMemory();
 await loadCtfStats();
-if (experienceSize()) console.log(`CTF experience memory: ${experienceSize()} fingerprint(s) loaded.`);
+console.log(`CTF brain store: ${brainStore.backendName()}${experienceSize() ? ` — ${experienceSize()} fingerprint(s) loaded` : ' (empty — learns from live solves)'}.`);
 server.listen(PORT, process.env.HOST || (IS_PRODUCTION ? '0.0.0.0' : '127.0.0.1'), () => {
   console.log(`http://127.0.0.1:${PORT}`);
   // تشغيل خادم الفحص الحقيقي تلقائياً — الواجهة تستخدمه إن كان متاحاً
