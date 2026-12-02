@@ -1708,27 +1708,43 @@ export async function httpRequest({ url, method = 'GET', headers, body, baseUrl 
 const WEB_PATHS = ['', '/robots.txt', '/flag', '/flag.txt', '/flag.php', '/flag.html', '/sitemap.xml',
   '/.git/config', '/.git/HEAD', '/.env', '/.htaccess', '/backup', '/backup.zip', '/admin', '/secret',
   '/api/flag', '/index.php~', '/config.php.bak', '/.well-known/security.txt', '/humans.txt'];
-export async function webRecon({ target, flagFormat, baseUrl, paths } = {}) {
+export async function webRecon({ target, flagFormat, baseUrl, paths, maxRequests = 40 } = {}) {
   const re = buildFlagRegex(flagFormat);
   const base = String(target || baseUrl || '').trim();
   if (!base) throw new Error('يلزم هدف (URL) للاستطلاع.');
-  const list = Array.isArray(paths) && paths.length ? paths : WEB_PATHS;
-  const lines = []; let allEvidence = ''; let foundFlag = null;
-  for (const p of list) {
-    if (foundFlag) break;
+  let origin; try { origin = new URL(base).origin; } catch { throw new Error('رابط غير صالح.'); }
+  const seen = new Set(), queue = [], lines = []; let allEvidence = '', foundFlag = null;
+  const enqueue = u => {
+    try { const abs = new URL(u, base).href.split('#')[0];
+      if (new URL(abs).origin === origin && !seen.has(abs) && seen.size < 120) { seen.add(abs); queue.push(abs); } } catch { /* skip */ }
+  };
+  enqueue(base);
+  for (const p of (Array.isArray(paths) && paths.length ? paths : WEB_PATHS)) enqueue(new URL(p || '/', base).href);
+  let budget = Math.min(Math.max(parseInt(maxRequests, 10) || 40, 1), 80);
+  while (queue.length && budget-- > 0 && !foundFlag) {
+    const u = queue.shift();
     let r;
-    try { r = await httpRequest({ url: p || base, method: 'GET', baseUrl: base }); }
-    catch (err) { lines.push(`${p || '/'} → خطأ: ${String(err?.message || err).slice(0, 60)}`); continue; }
-    lines.push(`${p || '/'} → HTTP ${r.status}`);
-    // search body + headers, and HTML comments specifically
+    try { r = await httpRequest({ url: u, method: 'GET' }); }
+    catch (err) { lines.push(`${u.replace(origin, '') || '/'} → خطأ: ${String(err?.message || err).slice(0, 40)}`); continue; }
+    const rel = u.replace(origin, '') || '/';
+    lines.push(`${rel} → HTTP ${r.status}`);
     const comments = [...r.body.matchAll(/<!--([\s\S]*?)-->/g)].map(c => c[1]).join('\n');
     const hay = `${r.headers}\n${r.body}\n${comments}`;
-    allEvidence += `\n[${p || '/'}]\n${hay.slice(0, 4000)}`;
+    allEvidence += `\n[${rel}]\n${hay.slice(0, 2500)}`;
     const hit = findFlag(hay, re);
-    if (hit) { foundFlag = hit; lines.push(`  🏁 flag في ${p || '/'}: ${hit}`); }
+    if (hit) { foundFlag = hit; lines.push(`  🏁 flag في ${rel}: ${hit}`); break; }
+    // Smart discovery: follow same-origin links/scripts/forms + note form inputs.
+    const ct = r.headers.toLowerCase();
+    if (/html|xml|javascript|json|text/.test(ct) || r.body.includes('<')) {
+      for (const m of r.body.matchAll(/(?:href|src|action|data-url|content)\s*=\s*["']([^"'<>\s]+)["']/gi)) enqueue(m[1]);
+      for (const m of r.body.matchAll(/["'](\/[A-Za-z0-9_./-]{2,60}\.(?:js|json|txt|php|html|bak|xml))["']/g)) enqueue(m[1]);
+      const forms = [...r.body.matchAll(/<form[^>]*action\s*=\s*["']([^"']+)["'][^>]*>/gi)].map(f => f[1]);
+      const inputs = [...r.body.matchAll(/<input[^>]*name\s*=\s*["']([^"']+)["']/gi)].map(i => i[1]);
+      if (forms.length || inputs.length) lines.push(`  نماذج: ${forms.slice(0, 3).join(', ')} | حقول: ${inputs.slice(0, 6).join(', ')}`);
+    }
   }
   return {
-    report: `استطلاع ويب لـ ${base}:\n${lines.join('\n')}${foundFlag ? `\n🏁 ${foundFlag}` : '\n(لم يظهر flag في المسارات الشائعة — جرّب scan/http للاستغلال)'}`,
+    report: `استطلاع ويب (زحف) لـ ${base} — زار ${seen.size - queue.length} صفحة:\n${lines.slice(0, 50).join('\n')}${foundFlag ? `\n🏁 ${foundFlag}` : '\n(لا flag في الصفحات/المسارات — جرّب scan (sqlmap) أو http للاستغلال)'}`,
     evidence: `${foundFlag || ''}\n${allEvidence}`.slice(0, EVIDENCE_CAP), flag: foundFlag,
   };
 }
@@ -2508,12 +2524,26 @@ if (process.argv[1] && /ctf-agent\.mjs$/.test(process.argv[1]) && process.argv.i
     // Web recon: a flag hidden in /robots.txt of a local test server is found.
     {
       const http = await import('node:http');
-      const srv = http.createServer((rq, rs) => { if (rq.url === '/robots.txt') { rs.writeHead(200); rs.end('User-agent: *\nDisallow: /secret\n# CTF{web_recon_works}'); } else { rs.writeHead(200); rs.end('<html><!-- nothing here --></html>'); } });
+      const srv = http.createServer((rq, rs) => {
+        if (rq.url === '/robots.txt') { rs.writeHead(200); rs.end('User-agent: *\nDisallow: /secret\n# CTF{web_recon_works}'); }
+        else if (rq.url === '/app.js') { rs.writeHead(200, { 'content-type': 'application/javascript' }); rs.end('const token="CTF{hidden_in_js}";console.log(token);'); }
+        else { rs.writeHead(200, { 'content-type': 'text/html' }); rs.end('<html><body><script src="/app.js"></script><a href="/page2">x</a></body></html>'); }
+      });
       await new Promise(r => srv.listen(0, '127.0.0.1', r));
       const port = srv.address().port;
       const wr = await webRecon({ target: `http://127.0.0.1:${port}/`, flagFormat: 'CTF{...}' });
-      truthy('web_recon finds flag in robots.txt', wr.flag === 'CTF{web_recon_works}');
-      await new Promise(r => srv.close(r));
+      truthy('web_recon finds flag (robots.txt or crawled JS)', wr.flag === 'CTF{web_recon_works}' || wr.flag === 'CTF{hidden_in_js}');
+      // crawl-only: no robots flag, flag lives in a linked JS file → discovery must find it
+      const srv2 = http.createServer((rq, rs) => {
+        if (rq.url === '/bundle.js') { rs.writeHead(200, { 'content-type': 'application/javascript' }); rs.end('var x=1; /* CTF{crawled_js} */'); }
+        else if (rq.url === '/robots.txt') { rs.writeHead(404); rs.end('no'); }
+        else { rs.writeHead(200, { 'content-type': 'text/html' }); rs.end('<html><head><script src="/bundle.js"></script></head></html>'); }
+      });
+      await new Promise(r => srv2.listen(0, '127.0.0.1', r));
+      const p2 = srv2.address().port;
+      const wr2 = await webRecon({ target: `http://127.0.0.1:${p2}/`, flagFormat: 'CTF{...}' });
+      truthy('web_recon crawls linked JS for flag', wr2.flag === 'CTF{crawled_js}');
+      await new Promise(r => srv.close(r)); await new Promise(r => srv2.close(r));
     }
 
     console.log(`\n${fail === 0 ? '✅ ALL PASS' : '❌ FAILURES'} — ${pass} passed, ${fail} failed`);
